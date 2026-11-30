@@ -29,6 +29,28 @@ class Category(str, Enum):
     CACHE_AND_COST = "cache-and-cost"
     RELIABILITY = "reliability"
     SAFETY = "safety"
+    SECURITY_TAINT = "security-taint"
+    SUPPLY_CHAIN = "supply-chain"
+
+
+@dataclass(frozen=True, slots=True)
+class TaintHop:
+    """Single propagation step in a source-to-sink taint flow."""
+
+    file_path: str
+    line: int
+    column: int
+    label: str
+    snippet: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file_path": self.file_path,
+            "line": self.line,
+            "column": self.column,
+            "label": self.label,
+            "snippet": self.snippet,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +67,8 @@ class RuleMetadata:
     precision: str
     tags: tuple[str, ...]
     recommendation: str
+    cwe_id: str = ""
+    confidence: str = "high"
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,11 +86,15 @@ class Finding:
     snippet: str = ""
     recommendation: str = ""
     fingerprint: str = ""
+    confidence: str = "high"
+    cwe_id: str = ""
+    taint_trace: tuple[TaintHop, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "rule_id": self.rule_id,
             "severity": self.severity.value,
+            "confidence": self.confidence,
             "message": self.message,
             "file_path": self.file_path,
             "line": self.line,
@@ -76,12 +104,16 @@ class Finding:
             payload["end_line"] = self.end_line
         if self.end_column is not None:
             payload["end_column"] = self.end_column
+        if self.cwe_id:
+            payload["cwe_id"] = self.cwe_id
         if self.snippet:
             payload["snippet"] = self.snippet
         if self.recommendation:
             payload["recommendation"] = self.recommendation
         if self.fingerprint:
             payload["fingerprint"] = self.fingerprint
+        if self.taint_trace:
+            payload["taint_trace"] = [hop.to_dict() for hop in self.taint_trace]
         return payload
 
 
@@ -92,7 +124,7 @@ class ScanReport:
     findings: tuple[Finding, ...]
     files_scanned: int
     suppressed_count: int = 0
-    tool_version: str = "0.1.0"
+    tool_version: str = "0.2.0"
     extra_metadata: dict[str, str] = field(default_factory=dict)
 
     @property

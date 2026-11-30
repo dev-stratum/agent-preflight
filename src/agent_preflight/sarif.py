@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import json
 from typing import Any
 
@@ -9,6 +12,22 @@ from agent_preflight.rules import RULES
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
 TOOL_INFORMATION_URI = "https://github.com/dev-stratum/agent-preflight"
+
+CODEX_CSV_HEADERS: tuple[str, ...] = (
+    "occurrence_id",
+    "finding_id",
+    "title",
+    "description",
+    "severity",
+    "confidence",
+    "status",
+    "rule_id",
+    "cwe_id",
+    "remediation",
+    "path",
+    "start_line",
+    "end_line",
+)
 
 
 def _sarif_level(severity: Severity) -> str:
@@ -28,6 +47,9 @@ def _normalize_sarif_uri(file_path: str) -> str:
 
 def _rule_entry(rule_id: str) -> dict[str, Any]:
     meta = RULES[rule_id]
+    tags = list(meta.tags)
+    if meta.cwe_id and meta.cwe_id.lower() not in tags:
+        tags.append(meta.cwe_id.lower())
     return {
         "id": meta.rule_id,
         "name": meta.name,
@@ -40,12 +62,32 @@ def _rule_entry(rule_id: str) -> dict[str, Any]:
         },
         "defaultConfiguration": {"level": _sarif_level(meta.default_severity)},
         "properties": {
-            "tags": list(meta.tags),
+            "tags": tags,
             "precision": meta.precision,
             "problem.severity": _sarif_level(meta.default_severity),
             "security-severity": meta.security_severity,
+            "cwe": meta.cwe_id,
         },
     }
+
+
+def _code_flows(finding: Finding) -> list[dict[str, Any]]:
+    if not finding.taint_trace:
+        return []
+    locations: list[dict[str, Any]] = []
+    for hop in finding.taint_trace:
+        locations.append(
+            {
+                "location": {
+                    "message": {"text": hop.label},
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": _normalize_sarif_uri(hop.file_path), "uriBaseId": "%SRCROOT%"},
+                        "region": {"startLine": max(1, hop.line), "startColumn": max(1, hop.column)},
+                    },
+                }
+            }
+        )
+    return [{"threadFlows": [{"locations": locations}]}]
 
 
 def _result_entry(finding: Finding, rule_index: int) -> dict[str, Any]:
@@ -65,22 +107,17 @@ def _result_entry(finding: Finding, rule_index: int) -> dict[str, Any]:
         "ruleIndex": rule_index,
         "level": _sarif_level(finding.severity),
         "message": {"text": msg_text},
-        "locations": [
-            {
-                "physicalLocation": {
-                    "artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"},
-                    "region": region,
-                }
-            }
-        ],
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}, "region": region}}],
     }
     if finding.fingerprint:
         entry["partialFingerprints"] = {"primaryLocationLineHash": finding.fingerprint}
+    if finding.taint_trace:
+        entry["codeFlows"] = _code_flows(finding)
     return entry
 
 
 def build_sarif_report(report: ScanReport) -> dict[str, Any]:
-    """Serialize a ScanReport to an OASIS SARIF 2.1.0 dictionary."""
+    """Serialize a ScanReport to an OASIS SARIF 2.1.0 dictionary (with taint codeFlows)."""
     ordered_rule_ids = sorted(RULES.keys())
     rule_index_map = {rid: idx for idx, rid in enumerate(ordered_rule_ids)}
     return {
@@ -108,3 +145,77 @@ def build_sarif_report(report: ScanReport) -> dict[str, Any]:
 def sarif_to_json(report: ScanReport, indent: int = 2) -> str:
     """Render a ScanReport as deterministic SARIF 2.1.0 JSON."""
     return json.dumps(build_sarif_report(report), indent=indent) + "\n"
+
+
+def _codex_severity(sev: Severity) -> str:
+    if sev is Severity.ERROR:
+        return "high"
+    if sev is Severity.WARNING:
+        return "medium"
+    return "low"
+
+
+def build_codex_findings_json(report: ScanReport) -> str:
+    """Render normalized findings JSON aligned with Codex Security evidence payloads."""
+    items: list[dict[str, Any]] = []
+    for f in report.findings:
+        meta = RULES.get(f.rule_id)
+        items.append(
+            {
+                "title": meta.short_description if meta else f.rule_id,
+                "description": f.message,
+                "severity": _codex_severity(f.severity),
+                "confidence": f.confidence,
+                "status": "open",
+                "details": {
+                    "rule": f.rule_id,
+                    "weakness_ids": [f.cwe_id] if f.cwe_id else [],
+                    "fingerprint": f.fingerprint,
+                },
+                "locations": [
+                    {
+                        "path": _normalize_sarif_uri(f.file_path),
+                        "start_line": f.line,
+                        "end_line": f.end_line or f.line,
+                    }
+                ],
+                "evidence": {
+                    "snippet": f.snippet,
+                    "taint_trace": [h.to_dict() for h in f.taint_trace],
+                },
+                "remediation": f.recommendation,
+            }
+        )
+    return json.dumps({"tool": "agent-preflight", "version": report.tool_version, "findings": items}, indent=2) + "\n"
+
+
+def build_codex_csv(report: ScanReport) -> str:
+    """Render findings in Codex Security Cloud CSV import format."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(CODEX_CSV_HEADERS)
+    for f in report.findings:
+        uri = _normalize_sarif_uri(f.file_path)
+        fp = f.fingerprint or hashlib.sha256(f"{f.rule_id}|{uri}|{f.line}".encode("utf-8")).hexdigest()[:32]
+        occ_id = f"occ_{fp[:16]}"
+        csf_id = f"csf_{hashlib.sha256(f'{f.rule_id}|{uri}'.encode('utf-8')).hexdigest()[:16]}"
+        meta = RULES.get(f.rule_id)
+        title = meta.short_description if meta else f.rule_id
+        writer.writerow(
+            [
+                occ_id,
+                csf_id,
+                title,
+                f.message,
+                _codex_severity(f.severity),
+                f.confidence,
+                "open",
+                f.rule_id,
+                f.cwe_id,
+                f.recommendation,
+                uri,
+                f.line,
+                f.end_line or f.line,
+            ]
+        )
+    return buf.getvalue()

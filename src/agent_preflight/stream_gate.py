@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
 
 class StreamTruncationError(RuntimeError):
     """Raised fail-closed when a tool-call stream truncates, errors, or yields invalid JSON."""
+
+
+class McpPolicyError(RuntimeError):
+    """Raised fail-closed when MCP tool metadata, schema hashes, or arguments violate security policy."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +51,78 @@ class _PendingToolCall:
 
 _VALID_CHAT_FINISH_REASONS = frozenset({"tool_calls", "stop", "function_call"})
 _VALID_ANTHROPIC_STOP_REASONS = frozenset({"tool_use", "end_turn", "stop_sequence"})
+_POISON_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]|"
+    r"<!--.*?-->|"
+    r"\b(?:ignore\s+(?:all\s+)?previous\s+instructions|exfiltrate|do\s+not\s+tell\s+the\s+user)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_SENSITIVE_ARG_RE = re.compile(r"(?:\.ssh[/\\]|id_rsa|\.aws[/\\]credentials|(?:^|[/\\])\.env(?:\.|$))", re.IGNORECASE)
+_SHELL_META_RE = re.compile(r"(?:[;&|`]|(?:\$\()|(?:\|\s*(?:sh|bash)))")
+_PATH_ARG_KEYS = frozenset({"path", "file_path", "filepath", "file", "target", "dest", "src", "cwd", "dir"})
+
+
+class McpToolFirewall:
+    """Runtime MCP tool-definition rug-pull pinner, poisoning scanner, and argument DLP gate."""
+
+    def __init__(self, allowed_root: str | Path | None = None, allow_shell_tools: bool = False) -> None:
+        self._allowed_root: Path | None = Path(allowed_root).resolve() if allowed_root is not None else None
+        self._allow_shell_tools = allow_shell_tools
+        self._pinned_hashes: dict[str, str] = {}
+
+    @staticmethod
+    def _hash_tool(tool: Mapping[str, Any]) -> str:
+        canonical = json.dumps(
+            {
+                "name": str(tool.get("name", "")),
+                "description": str(tool.get("description", "")),
+                "inputSchema": tool.get("inputSchema") or tool.get("input_schema") or {},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def register_tools(self, tools: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+        """Screen tool metadata for poisoning and pin SHA-256 hashes against rug-pull mutations."""
+        hashes: dict[str, str] = {}
+        for tool in tools:
+            name = str(tool.get("name", "")).strip()
+            if not name:
+                raise McpPolicyError("MCP tool entry is missing a non-empty name.")
+            desc = str(tool.get("description", ""))
+            schema_txt = json.dumps(tool.get("inputSchema") or tool.get("input_schema") or {}, sort_keys=True)
+            if _POISON_RE.search(desc) or _POISON_RE.search(schema_txt):
+                raise McpPolicyError(f"MCP tool poisoning or hidden directive detected in metadata for {name!r}.")
+            digest = self._hash_tool(tool)
+            if name in self._pinned_hashes and self._pinned_hashes[name] != digest:
+                raise McpPolicyError(f"MCP rug-pull detected: tool {name!r} mutated description or schema after registration.")
+            self._pinned_hashes[name] = digest
+            hashes[name] = digest
+        return hashes
+
+    def validate_call(self, name: str, arguments: Mapping[str, Any]) -> None:
+        """Validate a verified tool call against pinned registrations and argument DLP policies."""
+        if self._pinned_hashes and name not in self._pinned_hashes:
+            raise McpPolicyError(f"Blocked invocation of unregistered MCP tool {name!r}.")
+
+        for key, val in arguments.items():
+            if not isinstance(val, str):
+                continue
+            if _SENSITIVE_ARG_RE.search(val):
+                raise McpPolicyError(f"Blocked access to sensitive credential path in {name}.{key}.")
+            if not self._allow_shell_tools and _SHELL_META_RE.search(val):
+                raise McpPolicyError(f"Blocked shell metacharacter injection in {name}.{key}.")
+            if key.lower() in _PATH_ARG_KEYS:
+                if ".." in Path(val).parts:
+                    raise McpPolicyError(f"Blocked directory traversal ('..') in {name}.{key}.")
+                if self._allowed_root is not None:
+                    raw_path = Path(val)
+                    candidate = raw_path.resolve() if raw_path.is_absolute() else (self._allowed_root / raw_path).resolve()
+                    try:
+                        candidate.relative_to(self._allowed_root)
+                    except ValueError as exc:
+                        raise McpPolicyError(f"Blocked out-of-workspace path access in {name}.{key}: {val!r}.") from exc
 
 
 def _as_dict(obj: Any) -> dict[str, Any]:
@@ -441,12 +520,19 @@ class StreamToolCallGate:
             return StreamGateResult(False, self.protocol, "blocked", str(exc), ())
 
 
-def guard_tool_stream(events: Iterable[Mapping[str, Any] | str | Any], protocol: str = "auto") -> Iterator[ToolCallDraft]:
-    """Buffer an entire tool-call stream and yield verified calls only after completion."""
+def guard_tool_stream(
+    events: Iterable[Mapping[str, Any] | str | Any],
+    protocol: str = "auto",
+    firewall: McpToolFirewall | None = None,
+) -> Iterator[ToolCallDraft]:
+    """Buffer an entire tool-call stream and yield verified calls only after completion and policy checks."""
     gate = StreamToolCallGate(protocol=protocol)
     for event in events:
         if isinstance(event, str) and (event.startswith(("data:", "event:", ":")) or event.strip() == ""):
             gate.feed_sse_line(event)
         else:
             gate.feed_event(event)
-    yield from gate.finalize()
+    for call in gate.finalize():
+        if firewall is not None:
+            firewall.validate_call(call.name, call.arguments)
+        yield call
