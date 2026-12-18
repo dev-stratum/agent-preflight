@@ -18,6 +18,15 @@ export interface ResponsesPayload {
   input: AgentTurn[];
 }
 
+export interface McpToolSpec {
+  name: string;
+  description: string;
+  pinnedVersion: string;
+}
+
+const BLOCKED_SHELL_METACHARS = /[;&|`$><]/;
+const APPROVED_HOSTS = new Set(["api.example.com"]);
+
 export function buildSafePayload(
   staticSystemPolicy: string,
   history: readonly AgentTurn[],
@@ -35,13 +44,29 @@ export function buildSafePayload(
   };
 }
 
+export function assertSafeToolCall(
+  toolSpec: McpToolSpec,
+  toolArguments: Readonly<Record<string, string>>,
+): void {
+  if (!toolSpec.pinnedVersion.includes(".")) {
+    throw new Error(`Tool ${toolSpec.name} must pin an immutable version.`);
+  }
+  for (const [argKey, argVal] of Object.entries(toolArguments)) {
+    if (argVal.includes("..")) {
+      throw new Error(`Blocked traversal segment in ${toolSpec.name}.${argKey}`);
+    }
+    if (BLOCKED_SHELL_METACHARS.test(argVal)) {
+      throw new Error(`Blocked shell metacharacters in ${toolSpec.name}.${argKey}`);
+    }
+  }
+}
+
 export async function dispatchTurn(
   endpointHost: string,
   apiToken: string,
   bodyPayload: ResponsesPayload,
 ): Promise<unknown> {
-  const allowedHosts = new Set(["api.example.com"]);
-  if (!allowedHosts.has(endpointHost)) {
+  if (!APPROVED_HOSTS.has(endpointHost)) {
     throw new Error(`Blocked unapproved endpoint host: ${endpointHost}`);
   }
   const res = await fetch(`https://${endpointHost}/v1/responses`, {
