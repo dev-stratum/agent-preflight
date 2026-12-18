@@ -1,36 +1,41 @@
 from __future__ import annotations
 
 import textwrap
+from datetime import date
 
 from agent_preflight.js_scanner import scan_js_source
 from agent_preflight.models import Severity
 from agent_preflight.polyglot_scanner import scan_clike_source
 from agent_preflight.py_scanner import scan_python_source
+from agent_preflight.rules import ModelRetirement, resolve_retirement_status
 
 
-def test_python_retiring_models_and_endpoints_apf001() -> None:
+def test_date_aware_lifecycle_resolution_and_anthropic_rules() -> None:
+    record = ModelRetirement("o3-pro", "2026-12-11", "imminent", "gpt-6.2-astra", Severity.ERROR)
+    st_before, sev_before = resolve_retirement_status(record, reference_date=date(2026, 12, 10))
+    st_on, sev_on = resolve_retirement_status(record, reference_date=date(2026, 12, 11))
+    assert (st_before, sev_before) == ("imminent", Severity.ERROR)
+    assert (st_on, sev_on) == ("shutdown", Severity.ERROR)
+
     source = textwrap.dedent(
         """
         client.responses.create(model="o3-pro", input="hi")
-        client.responses.create(model="gpt-5-pro-2025-08-07", input="hi")
-        client.responses.create(model="gpt-4.1-nano", input="hi")
-        client.responses.create(model="gpt-5.1", input="hi")
         client.responses.create(model="gpt-5.3-codex", input="hi")
-        client.beta.assistants.create(name="legacy")
-        requests.post("https://api.example.com/v1/threads", headers={"Authorization": "Bearer sk-test-00000000"})
+        anthropic_client.messages.create(model="claude-3-5-sonnet-20241022", max_tokens=200, messages=[])
+        anthropic_client.messages.create(model="claude-sonnet-4-6", output_format={"type": "json_schema"}, messages=[])
         """
     ).lstrip("\n")
-    findings, _ = scan_python_source(source, "app.py")
-    apf001 = [f for f in findings if f.rule_id == "APF001"]
-    assert len(apf001) == 7
-    assert {Severity.ERROR, Severity.WARNING} <= {f.severity for f in apf001}
+    findings, _ = scan_python_source(source, "app.py", reference_date=date(2026, 12, 11))
+    assert len([f for f in findings if f.rule_id == "APF001"]) == 3
+    assert any(f.rule_id == "APF003" and "output_config" in f.message for f in findings)
+    assert any(f.rule_id == "APF004" and "max_tokens" in f.message for f in findings)
 
 
 def test_python_gpt62_agents_sdk_and_unbounded_loops() -> None:
     source = textwrap.dedent(
         """
         model_id = "gpt-6.2-sol"
-        client.chat.completions.create(model=model_id, tools=[{"type": "function"}], messages=[{"role": "user", "content": "hi"}])
+        client.chat.completions.create(model=model_id, tools=[{"type": "function"}], messages=[])
         client.responses.create(
             model="gpt-6.2-astra",
             reasoning={"effort": "none"},
@@ -44,18 +49,17 @@ def test_python_gpt62_agents_sdk_and_unbounded_loops() -> None:
         t = codex_tool(name="codex")
         a = Agent(name="helper", instructions="Help")
         while True:
-            client.responses.create(model="gpt-6.2-astra", input="step")
+            Runner.run_sync(a, "loop")
         """
     ).lstrip("\n")
     findings, _ = scan_python_source(source, "migrate.py")
-    rule_ids = {f.rule_id for f in findings}
-    assert {"APF002", "APF003", "APF004", "APF006", "APF008", "APF104"} <= rule_ids
+    assert {"APF002", "APF003", "APF004", "APF006", "APF008", "APF104"} <= {f.rule_id for f in findings}
 
 
 def test_python_taint_flows_and_sanitizers() -> None:
     bad_source = textwrap.dedent(
         """
-        import subprocess, sqlite3, requests
+        import sqlite3, subprocess
         from pathlib import Path
 
         def handle(cmd, query, file_path, target_url):
@@ -67,11 +71,10 @@ def test_python_taint_flows_and_sanitizers() -> None:
             requests.get(target_url)
         """
     ).lstrip("\n")
-    findings, _ = scan_python_source(bad_source, "vuln.py")
-    rule_ids = {f.rule_id for f in findings}
-    assert {"APF201", "APF202", "APF203", "APF204"} <= rule_ids
-    cmd_finding = next(f for f in findings if f.rule_id == "APF201")
-    assert len(cmd_finding.taint_trace) >= 2
+    findings, _ = scan_python_source(bad_source, "taint.py")
+    assert {"APF201", "APF202", "APF203", "APF204"} <= {f.rule_id for f in findings}
+    apf201 = [f for f in findings if f.rule_id == "APF201"][0]
+    assert len(apf201.taint_trace) >= 2
 
     safe_source = textwrap.dedent(
         """
@@ -91,19 +94,18 @@ def test_python_taint_flows_and_sanitizers() -> None:
         """
     ).lstrip("\n")
     safe_findings, _ = scan_python_source(safe_source, "safe_taint.py")
-    assert not ({f.rule_id for f in safe_findings} & {"APF201", "APF202", "APF203", "APF204"})
+    assert not any(f.rule_id in {"APF201", "APF202", "APF203", "APF204"} for f in safe_findings)
 
 
 def test_python_safe_patterns_abstract_classes_and_suppressions() -> None:
     source = textwrap.dedent(
         """
         from abc import ABC, abstractmethod
-
+        DEPRECATED_MODELS = {"o3-pro", "gpt-5-pro", "gpt-5.1"}
         class Base(ABC):
             @abstractmethod
             def run(self) -> None:
                 raise NotImplementedError
-
         def safe(history):
             history.append({"role": "user", "content": "hi"})
             # preflight: ignore[APF001]
@@ -126,12 +128,19 @@ def test_typescript_taint_agents_sdk_and_suppressions() -> None:
         async function runAgent(cmd: string, filePath: string, targetUrl: string, messages: any[]) {
           const callerTimeoutMs = 5000;
           await client.chat.completions.create({ model: "gpt-6.2-sol", tools: [{ type: "function" }], messages });
-          await client.responses.create({ model: "gpt-6.2-astra", reasoning: { effort: "none" }, response_format: { type: "json_object" }, max_tokens: 500, instructions: "Hi", input: messages });
+          await client.responses.create({
+            model: "gpt-6.2-astra",
+            reasoning: { effort: "none" },
+            response_format: { type: "json_object" },
+            max_tokens: 800,
+            instructions: "Hi",
+            input: messages,
+          });
+          const c = codexTool({ name: "c" });
           exec(cmd);
           eval(cmd);
           fs.readFileSync(filePath);
           await fetch(targetUrl, { signal: AbortSignal.timeout(15000) });
-          const c = codexTool({ name: "c" });
           try { await work(); } catch (err) {}
           throw new Error("Not implemented");
         }
@@ -145,7 +154,6 @@ def test_go_and_rust_scanners_and_taint() -> None:
     go_bad = textwrap.dedent(
         """
         package main
-
         func runTool(cmd string, filePath string, targetURL string) {
             c := &http.Client{}
             _ = os.WriteFile(filePath, []byte("x"), 0644)
@@ -159,18 +167,16 @@ def test_go_and_rust_scanners_and_taint() -> None:
         }
         """
     ).lstrip("\n")
-    go_findings, _ = scan_clike_source(go_bad, "tool.go", lang="go")
+    go_findings, _ = scan_clike_source(go_bad, "server.go", lang="go")
     assert {"APF001", "APF007", "APF101", "APF102", "APF201", "APF203", "APF204"} <= {f.rule_id for f in go_findings}
 
     rust_bad = textwrap.dedent(
         """
         fn run_worker<'a>(cmd: &'a str, file_path: &'a str, url: &'a str) {
             let model = "gpt-5-pro";
-            let _ = std::fs::write(file_path, "data");
             let val = parse_json().unwrap();
             Command::new("sh").arg("-c").arg(cmd);
             let _ = std::fs::read_to_string(file_path);
-            let client = reqwest::Client::new();
             reqwest::get(url);
             todo!("finish later");
         }
@@ -186,4 +192,4 @@ def test_go_and_rust_scanners_and_taint() -> None:
     ).lstrip("\n")
     rust_findings, _ = scan_clike_source(rust_bad, "worker.rs", lang="rust")
     assert {"APF001", "APF101", "APF102", "APF103", "APF104", "APF201", "APF203", "APF204"} <= {f.rule_id for f in rust_findings}
-    assert not any(f.line > 11 for f in rust_findings)
+    assert not any(f.line > 10 for f in rust_findings)

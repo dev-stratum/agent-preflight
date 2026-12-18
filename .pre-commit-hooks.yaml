@@ -1,0 +1,7 @@
+- id: agent-preflight
+  name: agent-preflight
+  description: Zero-dependency polyglot security, taint, and AI SDK pre-flight scanner
+  entry: agent-preflight
+  language: python
+  types_or: [python, ts, tsx, javascript, go, rust, yaml, json, toml, markdown]
+  pass_filenames: true

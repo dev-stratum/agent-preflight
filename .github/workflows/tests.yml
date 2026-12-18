@@ -34,9 +34,12 @@ jobs:
       - name: Run mypy --strict
         shell: bash
         run: python -m mypy --strict src
-      - name: Dogfood agent-preflight strictly on src, AGENTS, skills, and workflows
+      - name: Run polyglot precision/recall benchmark suite
         shell: bash
-        run: python -m agent_preflight.cli src AGENTS.md .codex .github/workflows --fail-on warning --sarif-out dogfood.sarif
+        run: python benchmarks/evaluate.py --strict
+      - name: Dogfood agent-preflight strictly on src, docs, skills, and workflows
+        shell: bash
+        run: python -m agent_preflight.cli src AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows --fail-on warning --sarif-out dogfood.sarif
 
   action-smoke-test:
     name: Composite Action (${{ matrix.os }})

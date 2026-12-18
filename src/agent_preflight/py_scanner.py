@@ -6,12 +6,15 @@ import re
 import tokenize
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import date
 
 from agent_preflight.models import Finding, Severity, TaintHop
 from agent_preflight.rules import (
     CONTEXT_CLIFF_TOKEN_THRESHOLD,
     GPT62_UNSUPPORTED_PARAMS,
     RETIRED_API_ENDPOINTS,
+    ModelRetirement,
+    is_anthropic_model,
     is_gpt62_model,
     is_gpt6_family,
     is_no_minimal_reasoning_model,
@@ -20,6 +23,7 @@ from agent_preflight.rules import (
     is_rule_table_identifier,
     make_finding,
     match_retired_model,
+    normalize_model_id,
     parse_suppression_directive,
 )
 
@@ -66,26 +70,20 @@ _RULE_METADATA_CTORS = frozenset({"RuleMetadata", "ModelRetirement", "RuleDefini
 _TIMEOUT_FUNC_NAMES = frozenset({"timeout", "Timeout", "wait_for"})
 
 _TAINT_PARAM_RE = re.compile(
-    r"^(?:prompt|user_input|user_msg|user_query|query|cmd|command|url|target_url|file_path|filepath|filename|payload|body|tool_args|arguments|raw_input|untrusted|llm_output|response_text)$",
+    r"^(?:user_?input|prompt|query|cmd|command|tool_?args|tool_?input|mcp_?args|payload|body|url|target_?url|file_?path|filepath|filename|path|raw_?sql|sql|argv|request|req|event|message|text)$",
     re.IGNORECASE,
 )
-_TAINT_ATTR_CHAINS = frozenset({
-    "request.json", "request.args", "request.form", "request.data", "request.values",
-    "sys.argv", "response.output_text", "msg.content",
-})
-_TAINT_CALL_CHAINS = frozenset({"input", "request.get_json", "request.json", "json.loads"})
-_SHELL_SINKS = frozenset({
-    "subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_output",
-    "subprocess.check_call", "os.system", "os.popen", "asyncio.create_subprocess_shell",
-})
-_HTTP_SINKS = frozenset({
-    "requests.get", "requests.post", "requests.put", "requests.delete", "requests.request",
-    "httpx.get", "httpx.post", "httpx.put", "httpx.delete", "httpx.request",
-    "urllib.request.urlopen",
-})
-_FS_SINKS = frozenset({"open", "os.remove", "os.unlink", "shutil.copy", "shutil.move"})
+_TAINT_CALL_CHAINS = frozenset({"input", "sys.argv", "os.getenv", "os.environ.get", "request.args.get", "request.json.get", "request.form.get"})
+_TAINT_ATTR_CHAINS = frozenset({"sys.argv", "os.environ", "request.json", "request.args", "request.data", "request.form"})
+_SHELL_SINKS = frozenset({"subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call", "subprocess.check_output", "os.system", "os.popen"})
+_EVAL_SINKS = frozenset({"eval", "exec", "builtins.eval", "builtins.exec"})
+_SQL_METHODS = frozenset({"execute", "executemany", "executescript"})
+_FS_SINKS = frozenset({"open", "os.remove", "os.unlink", "shutil.rmtree"})
 _FS_METHOD_SINKS = frozenset({"read_text", "write_text", "read_bytes", "write_bytes", "open", "unlink"})
-_UNSAFE_AGENT_TOOLS = frozenset({"codex_tool", "LocalShellTool", "ShellTool", "ComputerTool"})
+_HTTP_SINKS = frozenset({"requests.get", "requests.post", "requests.put", "requests.request", "httpx.get", "httpx.post", "httpx.request", "urllib.request.urlopen"})
+_SQL_KEYWORD_RE = re.compile(r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP)\b", re.IGNORECASE)
+_SHELL_SANITIZERS = frozenset({"shlex.quote", "shlex.split"})
+_O3_LEGACY_NO_NONE = frozenset({"o3", "o3-pro", "gpt-5-pro"})
 
 
 @dataclass
@@ -192,12 +190,22 @@ class _PythonAstAuditor(ast.NodeVisitor):
         file_path: str,
         suppressions: dict[int, set[str] | None],
         standalone_comment_lines: set[int],
+        initial_str_vars: Mapping[str, str] | None = None,
+        initial_num_vars: Mapping[str, float] | None = None,
+        extra_retirements: Mapping[str, ModelRetirement] | None = None,
+        reference_date: date | None = None,
     ) -> None:
         self.lines: list[str] = source.splitlines()
         self.file_path = file_path
         self.suppressions = suppressions
         self.standalone_comment_lines = standalone_comment_lines
-        self.scopes: list[_ScopeFrame] = [_ScopeFrame()]
+        self.extra_retirements = extra_retirements
+        self.reference_date = reference_date
+        base_frame = _ScopeFrame(
+            str_vars=dict(initial_str_vars or {}),
+            num_vars=dict(initial_num_vars or {}),
+        )
+        self.scopes: list[_ScopeFrame] = [base_frame]
         self.rule_table_depth: int = 0
         self.abstract_class_depth: int = 0
         self.abstract_func_depth: int = 0
@@ -254,7 +262,7 @@ class _PythonAstAuditor(ast.NodeVisitor):
         self.findings.append(
             make_finding(
                 rule_id, message, self.file_path, line, col, end_line, end_col,
-                self._snippet(line), severity_override, recommendation_override, taint_trace,
+                self._snippet(line), severity_override, recommendation_override, taint_trace=taint_trace,
             )
         )
 
@@ -294,6 +302,68 @@ class _PythonAstAuditor(ast.NodeVisitor):
             if scope.outer_timeouts:
                 return min(scope.outer_timeouts, key=lambda item: item[0])
         return None
+
+    def _is_shell_sanitized(self, node: ast.AST | None) -> bool:
+        return isinstance(node, ast.Call) and _dotted_name(node.func) in _SHELL_SANITIZERS
+
+    def _expr_taint(self, node: ast.AST | None) -> tuple[TaintHop, ...]:
+        if node is None or self._is_shell_sanitized(node):
+            return ()
+        if isinstance(node, ast.Name):
+            for scope in reversed(self.scopes):
+                if node.id in scope.taint_vars:
+                    return scope.taint_vars[node.id]
+            return ()
+        if isinstance(node, ast.Attribute):
+            dotted = _dotted_name(node)
+            if dotted in _TAINT_ATTR_CHAINS or dotted.startswith(("request.", "tool_args.")):
+                raw_ln = getattr(node, "lineno", 1)
+                ln = raw_ln if isinstance(raw_ln, int) else 1
+                raw_col = getattr(node, "col_offset", 0)
+                col = (raw_col if isinstance(raw_col, int) else 0) + 1
+                return (TaintHop(self.file_path, ln, col, f"Untrusted source {dotted!r}", self._snippet(ln).strip()),)
+            return self._expr_taint(node.value)
+        if isinstance(node, ast.Subscript):
+            return self._expr_taint(node.value)
+        if isinstance(node, ast.Call):
+            dotted = _dotted_name(node.func)
+            if dotted in _TAINT_CALL_CHAINS or dotted.endswith((".recv", ".read_text")):
+                raw_ln = getattr(node, "lineno", 1)
+                ln = raw_ln if isinstance(raw_ln, int) else 1
+                raw_col = getattr(node, "col_offset", 0)
+                col = (raw_col if isinstance(raw_col, int) else 0) + 1
+                return (TaintHop(self.file_path, ln, col, f"Untrusted call {dotted!r}", self._snippet(ln).strip()),)
+            if dotted in ("Path", "pathlib.Path", "os.path.join", "str") and node.args:
+                return self._expr_taint(node.args[0])
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "strip", "format", "encode", "decode", "lower"):
+                if (base_t := self._expr_taint(node.func.value)):
+                    return base_t
+                for arg in node.args:
+                    if (arg_t := self._expr_taint(arg)):
+                        return arg_t
+            return ()
+        if isinstance(node, ast.JoinedStr):
+            for part in node.values:
+                if isinstance(part, ast.FormattedValue) and (t := self._expr_taint(part.value)):
+                    return t
+            return ()
+        if isinstance(node, ast.BinOp):
+            return self._expr_taint(node.left) or self._expr_taint(node.right)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            for elt in node.elts:
+                if (t := self._expr_taint(elt)):
+                    return t
+        return ()
+
+    def _is_path_sanitized(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return any(node.id in s.sanitized_paths for s in reversed(self.scopes))
+        return False
+
+    def _is_url_sanitized(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return any(node.id in s.sanitized_urls for s in reversed(self.scopes))
+        return False
 
     def _is_dynamic_expr(self, node: ast.AST | None) -> str | None:
         if node is None:
@@ -337,77 +407,10 @@ class _PythonAstAuditor(ast.NodeVisitor):
                     return hit
         return None
 
-    def _is_shell_sanitized(self, node: ast.AST) -> bool:
-        return isinstance(node, ast.Call) and _dotted_name(node.func) == "shlex.quote"
-
-    def _is_path_sanitized(self, node: ast.AST) -> bool:
-        if isinstance(node, ast.Name):
-            return any(node.id in s.sanitized_paths for s in reversed(self.scopes))
-        return False
-
-    def _is_url_sanitized(self, node: ast.AST) -> bool:
-        if isinstance(node, ast.Name):
-            return any(node.id in s.sanitized_urls for s in reversed(self.scopes))
-        return False
-
-    def _expr_taint(self, node: ast.AST | None) -> tuple[TaintHop, ...]:
-        if node is None:
-            return ()
-        if self._is_shell_sanitized(node):
-            return ()
-        if isinstance(node, ast.Name):
-            for scope in reversed(self.scopes):
-                if node.id in scope.taint_vars:
-                    return scope.taint_vars[node.id]
-            return ()
-        if isinstance(node, ast.Attribute):
-            dotted = _dotted_name(node)
-            if dotted in _TAINT_ATTR_CHAINS or dotted.startswith(("request.", "tool_args.")):
-                ln = getattr(node, "lineno", 1)
-                col = getattr(node, "col_offset", 0) + 1
-                return (TaintHop(self.file_path, ln, col, f"Untrusted source {dotted!r}", self._snippet(ln).strip()),)
-            return self._expr_taint(node.value)
-        if isinstance(node, ast.Subscript):
-            dotted = _dotted_name(node.value)
-            if dotted in _TAINT_ATTR_CHAINS or dotted.startswith(("request.", "sys.argv", "arguments")):
-                ln = getattr(node, "lineno", 1)
-                col = getattr(node, "col_offset", 0) + 1
-                return (TaintHop(self.file_path, ln, col, f"Untrusted source {dotted}[...]", self._snippet(ln).strip()),)
-            return self._expr_taint(node.value)
-        if isinstance(node, ast.Call):
-            dotted = _dotted_name(node.func)
-            if dotted in _TAINT_CALL_CHAINS:
-                if dotted == "json.loads" and node.args and not self._expr_taint(node.args[0]):
-                    return ()
-                ln = getattr(node, "lineno", 1)
-                col = getattr(node, "col_offset", 0) + 1
-                return (TaintHop(self.file_path, ln, col, f"Untrusted call {dotted}()", self._snippet(ln).strip()),)
-            if isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "strip", "format", "encode", "decode", "lower"):
-                if (t := self._expr_taint(node.func.value)):
-                    return t
-                for arg in node.args:
-                    if (t := self._expr_taint(arg)):
-                        return t
-            if isinstance(node.func, ast.Name) and node.func.id in ("str", "Path") and node.args:
-                return self._expr_taint(node.args[0])
-            return ()
-        if isinstance(node, ast.JoinedStr):
-            for part in node.values:
-                if isinstance(part, ast.FormattedValue) and (t := self._expr_taint(part.value)):
-                    return t
-            return ()
-        if isinstance(node, ast.BinOp):
-            return self._expr_taint(node.left) or self._expr_taint(node.right)
-        if isinstance(node, (ast.List, ast.Tuple)):
-            for elt in node.elts:
-                if (t := self._expr_taint(elt)):
-                    return t
-        return ()
-
     def _check_model_usage(self, raw_model: str, node: ast.AST, extra_lines: tuple[int, ...] = ()) -> None:
         if self.rule_table_depth > 0:
             return
-        retirement = match_retired_model(raw_model)
+        retirement = match_retired_model(raw_model, self.extra_retirements, self.reference_date)
         if retirement is not None:
             status_label = "already shut down" if retirement.status == "shutdown" else f"retiring on {retirement.shutdown_date}"
             self._emit(
@@ -423,6 +426,7 @@ class _PythonAstAuditor(ast.NodeVisitor):
         owner_node: ast.AST,
         is_responses_api: bool,
         is_chat_completions_api: bool,
+        is_anthropic_api: bool = False,
     ) -> None:
         if self.rule_table_depth > 0:
             return
@@ -454,9 +458,10 @@ class _PythonAstAuditor(ast.NodeVisitor):
         effort_val = self._resolve_str(effort_node)
         if effort_val is not None and effort_owner_node is not None and model_str:
             effort_low = effort_val.lower()
-            if effort_low == "none" and (is_no_none_reasoning_model(model_str) or is_gpt6_family(model_str)):
+            norm_m = normalize_model_id(model_str)
+            if effort_low == "none" and (is_no_none_reasoning_model(model_str) or is_gpt6_family(model_str) or norm_m in _O3_LEGACY_NO_NONE):
                 self._emit("APF003", f"Model {model_str!r} rejects reasoning effort 'none' (HTTP 400).", effort_owner_node, extra_suppress_lines=(call_line,))
-            elif effort_low == "minimal" and is_no_minimal_reasoning_model(model_str):
+            elif effort_low == "minimal" and (is_no_minimal_reasoning_model(model_str) or norm_m in _O3_LEGACY_NO_NONE):
                 self._emit("APF003", f"Model {model_str!r} rejects reasoning effort 'minimal' (HTTP 400); use 'low'.", effort_owner_node, extra_suppress_lines=(call_line,))
 
         if model_str and is_gpt62_model(model_str):
@@ -467,6 +472,13 @@ class _PythonAstAuditor(ast.NodeVisitor):
                 self._emit("APF003", f"service_tier='flex' is unsupported on GPT-6.2 model {model_str!r}; use background mode.", entries["service_tier"][0], extra_suppress_lines=(call_line,))
             if "prompt_cache_retention" in entries and not _is_empty_or_none(entries["prompt_cache_retention"][1]):
                 self._emit("APF006", f"Replace legacy 'prompt_cache_retention' with prompt_cache_options={{'ttl': '30m'}} on {model_str!r}.", entries["prompt_cache_retention"][0], extra_suppress_lines=(call_line,))
+
+        # Anthropic Claude 4.5/4.6 contract checks
+        if is_anthropic_api or (model_str is not None and is_anthropic_model(model_str)):
+            if "output_format" in entries and not _is_empty_or_none(entries["output_format"][1]):
+                self._emit("APF003", "Anthropic Claude 4.5/4.6 deprecates 'output_format'; use output_config={'format': ...}.", entries["output_format"][0], extra_suppress_lines=(call_line,))
+            if is_anthropic_api and "max_tokens" not in entries:
+                self._emit("APF004", "Anthropic Messages API requires explicit 'max_tokens'.", owner_node, extra_suppress_lines=(call_line,))
 
         if is_responses_api:
             if "response_format" in entries and not _is_empty_or_none(entries["response_format"][1]):
@@ -484,8 +496,7 @@ class _PythonAstAuditor(ast.NodeVisitor):
 
         if "instructions" in entries and not _is_empty_or_none(entries["instructions"][1]):
             instr_key_node, instr_val_node = entries["instructions"]
-            dyn_hit = self._is_dynamic_expr(instr_val_node)
-            if dyn_hit:
+            if (dyn_hit := self._is_dynamic_expr(instr_val_node)):
                 self._emit("APF006", f"Dynamic expression {dyn_hit!r} in 'instructions' breaks prompt caching.", instr_val_node, extra_suppress_lines=(call_line,))
             elif is_responses_api and model_str and is_gpt62_model(model_str):
                 self._emit("APF006", f"GPT-6.2 ({model_str}) appends top-level 'instructions' after 'input'; place reusable guidance in the first developer item in 'input'.", instr_key_node, extra_suppress_lines=(call_line,))
@@ -528,11 +539,14 @@ class _PythonAstAuditor(ast.NodeVisitor):
     def _check_dict_standalone(self, node: ast.Dict) -> None:
         if self.rule_table_depth > 0:
             return
-        entries: dict[str, tuple[ast.AST, ast.AST]] = {
-            ks: (k, v) for k, v in zip(node.keys, node.values) if (ks := _str_literal(k)) is not None and k is not None
-        }
+        entries: dict[str, tuple[ast.AST, ast.AST]] = {}
+        for k, v in zip(node.keys, node.values):
+            ks = _str_literal(k)
+            if ks is not None and k is not None:
+                entries[ks] = (k, v)
         if not entries:
             return
+
         role = self._resolve_str(entries["role"][1]) if "role" in entries else None
         if role in ("system", "developer") and "content" in entries:
             if (dyn_hit := self._is_dynamic_expr(entries["content"][1])):
@@ -652,12 +666,11 @@ class _PythonAstAuditor(ast.NodeVisitor):
                     self._emit("APF101", f"Child timeout {name}={val_s:g}s exceeds outer timeout {outer[1]}={outer[0]:g}s.", rhs, extra_suppress_lines=(line,))
         if dyn_val is not None:
             self.scopes[-1].dynamic_vars.add(name)
-
         if self._is_shell_sanitized(rhs):
             self.scopes[-1].taint_vars.pop(name, None)
         elif (taint := self._expr_taint(rhs)):
-            col = getattr(rhs, "col_offset", 0) + 1
-            self.scopes[-1].taint_vars[name] = taint + (TaintHop(self.file_path, line, col, f"Assigned to {name!r}", self._snippet(line).strip()),)
+            hop = TaintHop(self.file_path, line, getattr(rhs, "col_offset", 0) + 1, f"Assigned to {name!r}", self._snippet(line).strip())
+            self.scopes[-1].taint_vars[name] = taint + (hop,)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         target_names: list[str] = []
@@ -750,6 +763,29 @@ class _PythonAstAuditor(ast.NodeVisitor):
                     self._emit("APF005", f"Deleting from conversation history {base.id!r} mutates earlier turns and drops GPT-6.2 reasoning items.", node)
         self.generic_visit(node)
 
+    def visit_If(self, node: ast.If) -> None:
+        test_dump = ast.dump(node.test)
+        if any(fn in test_dump for fn in ("urlparse", "startswith", "ALLOWED_HOSTS", "allowlist")):
+            for child in ast.walk(node.test):
+                if isinstance(child, ast.Name):
+                    self.scopes[-1].sanitized_urls.add(child.id)
+        if "relative_to" in test_dump or "commonpath" in test_dump:
+            for child in ast.walk(node.test):
+                if isinstance(child, ast.Name):
+                    self.scopes[-1].sanitized_paths.add(child.id)
+        self.generic_visit(node)
+
+    def visit_While(self, node: ast.While) -> None:
+        if self.rule_table_depth == 0 and isinstance(node.test, ast.Constant) and node.test.value is True:
+            has_exit = any(isinstance(sub, (ast.Break, ast.Return, ast.Raise)) for sub in ast.walk(node))
+            has_agent_call = any(
+                isinstance(sub, ast.Call) and any(tok in _dotted_name(sub.func) for tok in ("responses.", "completions.", "Runner.", "messages.create", "invoke"))
+                for sub in ast.walk(node)
+            )
+            if has_agent_call and not has_exit:
+                self._emit("APF104", "Unbounded `while True` agent loop without break/return or max_turns guard.", node)
+        self.generic_visit(node)
+
     def visit_With(self, node: ast.With) -> None:
         self._visit_with(node)
 
@@ -785,18 +821,6 @@ class _PythonAstAuditor(ast.NodeVisitor):
                 if (val := self._resolve_num(kw.value)) is not None:
                     return val
         return self._resolve_num(expr.args[0]) if expr.args else None
-
-    def visit_While(self, node: ast.While) -> None:
-        if self.rule_table_depth == 0 and isinstance(node.test, ast.Constant) and node.test.value is True:
-            has_exit = any(isinstance(sub, (ast.Break, ast.Return, ast.Raise)) for sub in ast.walk(node))
-            has_agent_call = any(
-                isinstance(sub, ast.Call)
-                and any(tok in _dotted_name(sub.func) for tok in ("responses.create", "completions.create", "Runner.run", "execute_tool"))
-                for sub in ast.walk(node)
-            )
-            if has_agent_call and not has_exit:
-                self._emit("APF104", "Unbounded `while True` agent/API loop has no break, return, or turn cap.", node)
-        self.generic_visit(node)
 
     def visit_For(self, node: ast.For) -> None:
         mult = 1
@@ -834,15 +858,6 @@ class _PythonAstAuditor(ast.NodeVisitor):
                         self._emit("APF007", f"Token threshold {iv:,} exceeds the 272,000-token GPT-6.2 pricing cliff.", op, extra_suppress_lines=(node.lineno,))
         self.generic_visit(node)
 
-    def visit_If(self, node: ast.If) -> None:
-        # Recognize explicit URL allowlist validation guards
-        test_src = ast.dump(node.test)
-        if "urlparse" in test_src or "allow" in test_src.lower():
-            for child in ast.walk(node.test):
-                if isinstance(child, ast.Name):
-                    self.scopes[-1].sanitized_urls.add(child.id)
-        self.generic_visit(node)
-
     def visit_Dict(self, node: ast.Dict) -> None:
         self._check_dict_standalone(node)
         self.generic_visit(node)
@@ -872,14 +887,43 @@ class _PythonAstAuditor(ast.NodeVisitor):
             if is_meta_ctor:
                 self.rule_table_depth -= 1
 
-    def _analyze_call(self, node: ast.Call, dotted: str, tail: str) -> None:
-        # Path containment sanitizer detection: base_path.resolve() + relative_to(...)
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "relative_to":
-            if isinstance(node.func.value, ast.Call) and isinstance(node.func.value.func, ast.Attribute) and isinstance(node.func.value.func.value, ast.Name):
-                self.scopes[-1].sanitized_paths.add(node.func.value.func.value.id)
-            elif isinstance(node.func.value, ast.Name):
-                self.scopes[-1].sanitized_paths.add(node.func.value.id)
+    def _check_taint_sinks(self, node: ast.Call, dotted: str, tail: str, kw_entries: Mapping[str, tuple[ast.AST, ast.AST]]) -> None:
+        sink_hop = TaintHop(self.file_path, node.lineno, node.col_offset + 1, f"Sink {dotted or tail}()", self._snippet(node.lineno).strip())
 
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "relative_to" and isinstance(node.func.value, ast.Name):
+            self.scopes[-1].sanitized_paths.add(node.func.value.id)
+
+        shell_true = "shell" in kw_entries and isinstance(kw_entries["shell"][1], ast.Constant) and kw_entries["shell"][1].value is True
+        if dotted in _SHELL_SINKS and (shell_true or dotted.startswith("os.")):
+            for arg in node.args:
+                if (taint := self._expr_taint(arg)):
+                    self._emit("APF201", f"Tainted input reaches shell command sink {dotted}().", arg, extra_suppress_lines=(node.lineno,), taint_trace=taint + (sink_hop,))
+
+        if dotted in _EVAL_SINKS and node.args:
+            if (taint := self._expr_taint(node.args[0])):
+                self._emit("APF202", f"Tainted expression reaches dynamic code execution {dotted}().", node.args[0], extra_suppress_lines=(node.lineno,), taint_trace=taint + (sink_hop,))
+
+        if tail in _SQL_METHODS and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, (ast.JoinedStr, ast.BinOp)) or (_str_literal(arg0) is None):
+                taint = self._expr_taint(arg0)
+                if taint and (_SQL_KEYWORD_RE.search(self._snippet(node.lineno)) or isinstance(arg0, (ast.JoinedStr, ast.BinOp))):
+                    self._emit("APF202", "Interpolated tainted input reaches SQL execution sink (use parameterized queries).", arg0, extra_suppress_lines=(node.lineno,), taint_trace=taint + (sink_hop,))
+
+        if dotted in _FS_SINKS and node.args:
+            if not self._is_path_sanitized(node.args[0]) and (taint := self._expr_taint(node.args[0])):
+                self._emit("APF203", f"Tainted file path reaches {dotted}() without containment check.", node.args[0], extra_suppress_lines=(node.lineno,), taint_trace=taint + (sink_hop,))
+        elif tail in _FS_METHOD_SINKS and isinstance(node.func, ast.Attribute):
+            target_obj = node.func.value
+            if not self._is_path_sanitized(target_obj) and (taint := self._expr_taint(target_obj)):
+                self._emit("APF203", f"Tainted path reaches .{tail}() without containment check.", target_obj, extra_suppress_lines=(node.lineno,), taint_trace=taint + (sink_hop,))
+
+        if dotted in _HTTP_SINKS:
+            url_node: ast.AST | None = kw_entries["url"][1] if "url" in kw_entries else (node.args[0] if node.args else None)
+            if url_node is not None and not self._is_url_sanitized(url_node) and (taint := self._expr_taint(url_node)):
+                self._emit("APF204", f"Tainted URL reaches outbound HTTP client {dotted}() without allowlist check.", url_node, extra_suppress_lines=(node.lineno,), taint_trace=taint + (sink_hop,))
+
+    def _analyze_call(self, node: ast.Call, dotted: str, tail: str) -> None:
         if ".beta.assistants" in dotted or ".beta.threads" in dotted or dotted.endswith(("beta.assistants", "beta.threads")):
             self._emit("APF001", f"Retired Assistants/Threads API call ({dotted}) shut down on 2026-08-26; migrate to Responses API.", node)
 
@@ -897,33 +941,42 @@ class _PythonAstAuditor(ast.NodeVisitor):
 
         kw_entries: dict[str, tuple[ast.AST, ast.AST]] = {kw.arg: (kw, kw.value) for kw in node.keywords if kw.arg is not None}
         for hk in ("input", "messages"):
-            if hk in kw_entries and isinstance((hk_val := kw_entries[hk][1]), ast.Name):
-                self.scopes[-1].history_vars.add(hk_val.id)
+            if hk in kw_entries:
+                hk_val = kw_entries[hk][1]
+                if isinstance(hk_val, ast.Name):
+                    self.scopes[-1].history_vars.add(hk_val.id)
 
-        # OpenAI Agents SDK & Codex Tool checks (APF008)
-        if tail in _UNSAFE_AGENT_TOOLS:
-            has_sandbox = any(k in kw_entries for k in ("sandbox_mode", "sandbox", "sandbox_config", "approval_mode"))
-            if not has_sandbox:
-                self._emit("APF008", f"Agents SDK tool {tail}() lacks explicit sandbox/approval policy; enforce SandboxRunConfig.", node)
-        if tail == "Agent" and "instructions" in kw_entries and "model" not in kw_entries:
-            self._emit("APF008", "OpenAI Agents SDK Agent(...) omits explicit model=; pin an active model to prevent SDK default drift.", node)
-
-        # Taint Sinks (APF201-APF204)
         self._check_taint_sinks(node, dotted, tail, kw_entries)
+
+        if tail == "codex_tool":
+            if "sandbox_options" not in kw_entries and "sandbox" not in kw_entries and "SandboxRunConfig" not in self._snippet(node.lineno):
+                self._emit("APF008", "codex_tool invoked without explicit sandbox_options / SandboxRunConfig isolation.", node)
+        elif tail == "Agent" and "instructions" in kw_entries and "model" not in kw_entries:
+            self._emit("APF008", "OpenAI Agents SDK Agent() relies on implicit default model; pin model= explicitly.", node)
+        elif dotted in ("Runner.run", "Runner.run_sync", "Runner.run_streamed") and "max_turns" not in kw_entries:
+            self._emit("APF104", f"{dotted}() called without explicit max_turns cap; risk of unbounded agent loop.", node)
 
         is_responses = ".responses." in dotted or dotted.startswith("responses.") or any((s := _str_literal(a)) is not None and "/v1/responses" in s for a in node.args)
         is_chat = ".chat.completions." in dotted or dotted.startswith("chat.completions.") or any((s := _str_literal(a)) is not None and "/v1/chat/completions" in s for a in node.args)
+        is_anthropic = ".messages.create" in dotted or ".messages.stream" in dotted or any((s := _str_literal(a)) is not None and "api.anthropic.com/v1/messages" in s for a in node.args)
 
         if kw_entries:
-            self._check_payload_mapping(kw_entries, node, is_responses, is_chat)
+            self._check_payload_mapping(kw_entries, node, is_responses, is_chat, is_anthropic_api=is_anthropic)
 
         for body_kw in ("json", "payload", "body"):
-            if body_kw in kw_entries and isinstance((body_val := kw_entries[body_kw][1]), ast.Dict):
-                d_entries: dict[str, tuple[ast.AST, ast.AST]] = {
-                    ks: (dk, dv) for dk, dv in zip(body_val.keys, body_val.values) if (ks := _str_literal(dk)) is not None and dk is not None
-                }
-                if d_entries:
-                    self._check_payload_mapping(d_entries, node, is_responses, is_chat)
+            if body_kw in kw_entries:
+                body_val = kw_entries[body_kw][1]
+                if isinstance(body_val, ast.Dict):
+                    d_entries: dict[str, tuple[ast.AST, ast.AST]] = {
+                        ks: (dk, dv)
+                        for dk, dv in zip(body_val.keys, body_val.values)
+                        if (ks := _str_literal(dk)) is not None and dk is not None
+                    }
+                    if d_entries:
+                        self._check_payload_mapping(d_entries, node, is_responses, is_chat, is_anthropic_api=is_anthropic)
+
+        if dotted in _HTTP_SINKS and "timeout" not in kw_entries:
+            self._emit("APF101", f"{dotted}() called without explicit timeout= (may hang indefinitely).", node, severity_override=Severity.WARNING)
 
         if tail not in _TIMEOUT_FUNC_NAMES and tail != "wait_for":
             outer = self._active_outer_timeout()
@@ -933,49 +986,6 @@ class _PythonAstAuditor(ast.NodeVisitor):
                     self._emit("APF101", f"Inner timeout={t_val:g}s on {dotted or tail}() exceeds {outer[1]}={outer[0]:g}s.", kw_entries["timeout"][1], extra_suppress_lines=(node.lineno,))
                 elif self.loop_multiplier > 1 and effective > outer[0]:
                     self._emit("APF101", f"Loop retry budget ({self.loop_multiplier} x {t_val:g}s = {effective:g}s) exceeds {outer[1]}={outer[0]:g}s.", kw_entries["timeout"][1], extra_suppress_lines=(node.lineno,))
-
-    def _check_taint_sinks(
-        self,
-        node: ast.Call,
-        dotted: str,
-        tail: str,
-        kw_entries: Mapping[str, tuple[ast.AST, ast.AST]],
-    ) -> None:
-        sink_hop = TaintHop(self.file_path, node.lineno, node.col_offset + 1, f"Sink {dotted or tail}()", self._snippet(node.lineno).strip())
-
-        # APF201: Shell / command injection
-        is_shell_call = dotted in _SHELL_SINKS
-        if is_shell_call:
-            shell_true = "shell" in kw_entries and isinstance(kw_entries["shell"][1], ast.Constant) and kw_entries["shell"][1].value is True
-            if dotted in ("os.system", "os.popen", "asyncio.create_subprocess_shell") or shell_true:
-                if node.args and (taint := self._expr_taint(node.args[0])):
-                    self._emit("APF201", f"Tainted value flows into shell execution sink {dotted}().", node, taint_trace=taint + (sink_hop,))
-
-        # APF202: Eval / SQL injection
-        if dotted in ("eval", "exec", "builtins.eval", "builtins.exec") and node.args:
-            if (taint := self._expr_taint(node.args[0])):
-                self._emit("APF202", f"Tainted value flows into dynamic code execution {dotted}().", node, taint_trace=taint + (sink_hop,))
-        if tail in ("execute", "executemany", "raw") and node.args:
-            arg0 = node.args[0]
-            if isinstance(arg0, (ast.JoinedStr, ast.BinOp)) or (isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Attribute) and arg0.func.attr == "format"):
-                if (taint := self._expr_taint(arg0)):
-                    self._emit("APF202", f"Tainted SQL interpolation in .{tail}() (use parameterized query).", node, taint_trace=taint + (sink_hop,))
-
-        # APF203: Path traversal
-        if dotted in _FS_SINKS and node.args:
-            arg0 = node.args[0]
-            if not self._is_path_sanitized(arg0) and (taint := self._expr_taint(arg0)):
-                self._emit("APF203", f"Unsanitized tainted path reaches filesystem sink {dotted}().", node, taint_trace=taint + (sink_hop,))
-        elif tail in _FS_METHOD_SINKS and isinstance(node.func, ast.Attribute):
-            target_obj = node.func.value
-            if not self._is_path_sanitized(target_obj) and (taint := self._expr_taint(target_obj)):
-                self._emit("APF203", f"Unsanitized tainted path reaches filesystem sink .{tail}().", node, taint_trace=taint + (sink_hop,))
-
-        # APF204: SSRF
-        if dotted in _HTTP_SINKS:
-            url_node = kw_entries["url"][1] if "url" in kw_entries else (node.args[0] if node.args else None)
-            if url_node is not None and not self._is_url_sanitized(url_node) and (taint := self._expr_taint(url_node)):
-                self._emit("APF204", f"Tainted URL flows into HTTP sink {dotted}() without allowlist validation.", node, taint_trace=taint + (sink_hop,))
 
     def _check_endpoint_str(self, raw_url: str, node: ast.AST, call_line: int) -> None:
         for path, (shutdown_date, replacement) in RETIRED_API_ENDPOINTS.items():
@@ -999,13 +1009,29 @@ class _PythonAstAuditor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def scan_python_source(source: str, file_path: str) -> tuple[list[Finding], int]:
+def scan_python_source(
+    source: str,
+    file_path: str,
+    initial_str_vars: Mapping[str, str] | None = None,
+    initial_num_vars: Mapping[str, float] | None = None,
+    extra_retirements: Mapping[str, ModelRetirement] | None = None,
+    reference_date: date | None = None,
+) -> tuple[list[Finding], int]:
     """Audit Python source text and return (findings, suppressed_count)."""
     try:
         tree = ast.parse(source, filename=file_path)
     except SyntaxError:
         return [], 0
     suppressions, standalone_comments = _extract_suppressions(source)
-    auditor = _PythonAstAuditor(source, file_path, suppressions, standalone_comments)
+    auditor = _PythonAstAuditor(
+        source,
+        file_path,
+        suppressions,
+        standalone_comments,
+        initial_str_vars=initial_str_vars,
+        initial_num_vars=initial_num_vars,
+        extra_retirements=extra_retirements,
+        reference_date=reference_date,
+    )
     auditor.visit(tree)
     return auditor.findings, auditor.suppressed_count

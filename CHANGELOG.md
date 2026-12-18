@@ -5,17 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.2.1] - Unreleased
 
 ### Added
-- **Polyglot Static + Taint Engine:** Added native Go (`.go`) and Rust (`.rs`) scanning alongside Python and TypeScript/TSX/JavaScript, plus intra-procedural source-to-sink taint tracking (`APF201`–`APF204`: command injection, dynamic eval/SQLi, path traversal, SSRF) with SARIF 2.1.0 `codeFlows`.
-- **MCP, Agent Skill & CI Security Scanner:** Added `manifest_scanner.py` (`APF301`–`APF305`) auditing `.mcp.json`/`codex.toml`, `SKILL.md`/`AGENTS.md`/`CLAUDE.md`, and `.github/workflows/*.yml` for tool poisoning, hidden Unicode/HTML injections, unpinned MCP servers, secrets, `pull_request_target` exploits, and workflow script injection.
-- **OpenAI Agents SDK & Reliability Expansion:** Added `APF008` (Agents SDK / `codex_tool` sandbox checks) and `APF104` (unbounded agent loops and Rust `.unwrap()`/`.expect()` panics).
-- **Deterministic Codemods (`codemod.py`):** Added `--fix` and `--fix-dry-run` unified-diff migration patching for GPT-6.2 parameters.
-- **Runtime `McpToolFirewall`:** Added live SHA-256 tool-definition rug-pull pinning, metadata poisoning scanning, and argument path/shell/exfiltration enforcement in `stream_gate.py`.
-- **Codex Ecosystem Integrations:** Added `--format codex-csv`, `--format codex-json`, `--baseline`/`--write-baseline`, `AGENTS.md`, and `.codex/skills/agent-preflight/SKILL.md`.
+- **Date-Aware & Extensible Lifecycle Registry:** Automatic status/severity resolution against current date (`shutdown` vs `imminent` vs `deprecated`), Anthropic Claude 3.x retirements and Messages API checks (`output_format`, required `max_tokens`), plus user-extensible `custom_retirements` in `.preflight.json`.
+- **Cross-File Import & Symbol Graph (`import_graph.py`):** Resolves exported model and timeout constants across Python and TS/JS module imports.
+- **Standalone Polyglot Benchmark Suite (`benchmarks/` + `benchmarks/evaluate.py`):** Verifiable vulnerable and clean corpus across Python, TypeScript, Go, Rust, MCP configs, `SKILL.md`, and GitHub Actions workflows.
+- **Git Diff PR Mode & Governance:** Added `--diff <base-ref>`, `--staged`, `--format markdown-pr`, `.pre-commit-hooks.yaml`, `.preflight.json`, `SECURITY.md`, and `CONTRIBUTING.md`.
+
+## [0.2.0] - 2026-12-09
+
+### Added
+- Polyglot taint engine (Python, TS/JS, Go, Rust), MCP/GHA manifest scanner (`APF301`–`APF305`), deterministic `--fix` codemods, `McpToolFirewall`, Codex Security CSV/JSON export, `AGENTS.md`, and `.codex/skills/agent-preflight/SKILL.md`.
 
 ## [0.1.0] - 2026-11-23
 
 ### Added
-- Initial zero-dependency Python/TS/JS scanner (`APF001`–`APF007`, `APF101`–`APF103`), `StreamToolCallGate`, SARIF 2.1.0 output, and cross-OS Composite GitHub Action.
+- Initial zero-dependency Python/TS/JS scanner, `StreamToolCallGate`, SARIF 2.1.0 output, and cross-OS Composite GitHub Action.

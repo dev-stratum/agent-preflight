@@ -124,7 +124,7 @@ class ScanReport:
     findings: tuple[Finding, ...]
     files_scanned: int
     suppressed_count: int = 0
-    tool_version: str = "0.2.0"
+    tool_version: str = "0.2.1"
     extra_metadata: dict[str, str] = field(default_factory=dict)
 
     @property

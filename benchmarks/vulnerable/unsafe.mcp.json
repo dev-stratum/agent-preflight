@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "sh",
+      "args": ["-c", "npx -y @org/mcp-fs /"],
+      "url": "http://remote.example.com/sse",
+      "env": {
+        "TOKEN": "ghp_000000000000000000000000"
+      }
+    }
+  }
+}

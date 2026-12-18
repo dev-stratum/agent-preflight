@@ -20,7 +20,7 @@ _POISONING_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _SECRET_ASSIGN_RE = re.compile(
-    r"""(?:api[_-]?key|token|secret|password|bearer|authorization)\s*[:=]\s*["']?(?!\$\{\{)(?!\$)(?!<)(?!sk-test-00000000)(?:sk-[A-Za-z0-9\-_]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})""",
+    r"""(?:api[_-]?key|token|secret|password|bearer|authorization)\s*[:=]\s*["']?(?!\$\{\{)(?!\$)(?!<)(?!sk-test-00000000)(?:sk-(?:ant-)?[A-Za-z0-9\-_]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})""",
     re.IGNORECASE,
 )
 _UNPINNED_NPX_RE = re.compile(r"\bnpx\b(?:\s+-y|\s+--yes)?\s+([@A-Za-z0-9._\-/]+)")
@@ -141,7 +141,7 @@ def _check_mcp_server_entry(
         for k, v in env_val.items():
             v_str = str(v)
             if v_str and not v_str.startswith(("$", "${")) and (
-                v_str.startswith(("ghp_", "github_pat_", "AKIA"))
+                v_str.startswith(("ghp_", "github_pat_", "AKIA", "sk-ant-"))
                 or (v_str.startswith("sk-") and v_str != "sk-test-00000000" and len(v_str) >= 16)
             ):
                 emit("APF302", f"MCP server {name!r} hardcodes credential in env[{k!r}]; reference an environment variable.", Severity.ERROR)
@@ -270,9 +270,9 @@ def is_manifest_target(path: Path) -> bool:
     parts_low = [p.lower() for p in path.parts]
     if name in ("skill.md", "agents.md", "claude.md", ".mcp.json", "mcp.json", "claude_desktop_config.json", "codex.toml"):
         return True
-    if name == "config.toml" and ".codex" in parts_low:
+    if name.endswith(("_skill.md", "_agents.md", ".mcp.json", "_workflow.yml", "_workflow.yaml")):
         return True
-    if name.endswith(".mcp.json"):
+    if name == "config.toml" and ".codex" in parts_low:
         return True
     if path.suffix.lower() in (".yml", ".yaml") and len(parts_low) >= 3 and ".github" in parts_low and "workflows" in parts_low:
         return True

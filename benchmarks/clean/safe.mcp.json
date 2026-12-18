@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["@org/mcp-fs@1.2.3", "./workspace"]
+    }
+  }
+}

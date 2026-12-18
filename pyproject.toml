@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-preflight"
-version = "0.2.0"
-description = "Zero-dependency polyglot security, taint, codemod, MCP firewall, and OpenAI GPT-6.2 migration scanner with SARIF 2.1.0 and Codex Security export."
+version = "0.2.1"
+description = "Zero-dependency polyglot security, cross-file taint, codemod, MCP firewall, and OpenAI/Anthropic migration scanner with SARIF 2.1.0 and Codex Security export."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -15,6 +15,7 @@ authors = [
 ]
 keywords = [
   "openai",
+  "anthropic",
   "codex",
   "mcp-security",
   "gpt-6.2",

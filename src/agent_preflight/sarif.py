@@ -219,3 +219,27 @@ def build_codex_csv(report: ScanReport) -> str:
             ]
         )
     return buf.getvalue()
+
+
+def format_markdown_pr(report: ScanReport) -> str:
+    """Render a clean Markdown PR summary report with CWE tags and taint trails."""
+    lines = [
+        "### `agent-preflight` Security & Migration Summary",
+        "",
+        f"- **Files scanned:** {report.files_scanned}",
+        f"- **Errors:** {report.error_count} | **Warnings:** {report.warning_count} | **Suppressed:** {report.suppressed_count}",
+        "",
+    ]
+    if not report.findings:
+        lines.append("No blocking security, taint, MCP, or API migration issues detected.")
+        return "\n".join(lines) + "\n"
+
+    lines.extend([
+        "| Severity | Rule | CWE | Location | Finding |",
+        "| --- | --- | --- | --- | --- |",
+    ])
+    for f in report.findings:
+        msg = f.message.replace("|", "\\|")
+        cwe = f.cwe_id or "-"
+        lines.append(f"| `{f.severity.value}` | `{f.rule_id}` | `{cwe}` | `{_normalize_sarif_uri(f.file_path)}:{f.line}` | {msg} |")
+    return "\n".join(lines) + "\n"

@@ -51,18 +51,15 @@ def transform_source(source: str, suffix: str) -> tuple[str, int]:
     return updated, total
 
 
-def run_codemods(
-    file_paths: Iterable[tuple[Path, str]],
-    apply_changes: bool = False,
-) -> list[CodemodPatch]:
+def run_codemods(file_paths: Iterable[tuple[Path, str]], apply_changes: bool = False) -> list[CodemodPatch]:
     """Generate unified diffs and optionally apply GPT-6.2 migration patches on disk."""
     patches: list[CodemodPatch] = []
-    for abs_path, display_path in file_paths:
-        suffix = abs_path.suffix.lower()
+    for abs_file, display_path in file_paths:
+        suffix = abs_file.suffix.lower()
         if suffix not in (".py", ".ts", ".tsx", ".js"):
             continue
         try:
-            original = abs_path.read_text(encoding="utf-8")
+            original = abs_file.read_text(encoding="utf-8")
         except OSError:
             continue
 
@@ -80,7 +77,7 @@ def run_codemods(
         )
         written = False
         if apply_changes:
-            with abs_path.open("w", encoding="utf-8", newline="\n") as fh:
+            with abs_file.open("w", encoding="utf-8", newline="\n") as fh:
                 fh.write(updated)
             written = True
         patches.append(CodemodPatch(display_path, diff, count, written))

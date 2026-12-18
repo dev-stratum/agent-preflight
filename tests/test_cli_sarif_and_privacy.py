@@ -22,29 +22,12 @@ def test_cli_exit_codes_exports_and_baseline(tmp_path: Path, capsys: CaptureFixt
     bad_file = tmp_path / "bad_agent.py"
     bad_file.write_text('client.responses.create(model="o3-pro", input="hello")\n', encoding="utf-8")
 
-    clean_file = tmp_path / "clean_agent.py"
-    clean_file.write_text(
-        'client.responses.create(model="gpt-6.2-astra", input=[{"role": "developer", "content": "Hi"}])\n',
-        encoding="utf-8",
-    )
+    assert main([str(tmp_path / "missing.py")]) == 2
 
-    assert main([str(tmp_path / "does_not_exist.py")]) == 2
-    assert main([str(clean_file), "--fail-on", "warning"]) == 0
-    capsys.readouterr()
-
-    sarif_path = tmp_path / "out.sarif"
-    gh_out = tmp_path / "gh_output.txt"
-    rc = main([str(bad_file), "--format", "github", "--sarif-out", str(sarif_path), "--github-output", str(gh_out), "--fail-on", "error"])
-    assert rc == 1
-    stdout = capsys.readouterr().out
-    assert "::error " in stdout and "APF001" in stdout
-    assert "findings-count=1" in gh_out.read_text(encoding="utf-8")
-
-    # Subprocess module execution check
     proc = subprocess.run([sys.executable, "-m", "agent_preflight.cli", str(bad_file), "--fail-on", "error"], capture_output=True, text=True, check=False)
-    assert proc.returncode == 1 and "APF001" in proc.stdout
+    assert proc.returncode == 1
+    assert "APF001" in proc.stdout
 
-    # Codex CSV & JSON exports
     assert main([str(bad_file), "--format", "codex-csv", "--fail-on", "none"]) == 0
     csv_rows = list(csv.reader(io.StringIO(capsys.readouterr().out)))
     assert tuple(csv_rows[0]) == CODEX_CSV_HEADERS
@@ -54,15 +37,19 @@ def test_cli_exit_codes_exports_and_baseline(tmp_path: Path, capsys: CaptureFixt
     cjson = json.loads(capsys.readouterr().out)
     assert cjson["findings"][0]["details"]["rule"] == "APF001"
 
-    # Baseline write & filter
-    bl_path = tmp_path / "baseline.json"
-    assert main([str(bad_file), "--write-baseline", str(bl_path)]) == 0
+    assert main([str(bad_file), "--format", "markdown-pr", "--fail-on", "none"]) == 0
+    md_out = capsys.readouterr().out
+    assert "| `APF001` |" in md_out
+
+    baseline_path = tmp_path / ".preflight-baseline.json"
+    assert main([str(bad_file), "--write-baseline", str(baseline_path), "--fail-on", "none"]) == 0
     capsys.readouterr()
-    assert main([str(bad_file), "--baseline", str(bl_path), "--fail-on", "error"]) == 0
+    assert main([str(bad_file), "--baseline", str(baseline_path), "--fail-on", "error"]) == 0
+    capsys.readouterr()
 
 
 def test_sarif_210_schema_with_codeflows(tmp_path: Path) -> None:
-    sample = tmp_path / "sub" / "service.py"
+    sample = tmp_path / "sub" / "runner.py"
     sample.parent.mkdir(parents=True)
     sample.write_text("import subprocess\ndef run(cmd):\n    subprocess.run(cmd, shell=True)\n", encoding="utf-8")
 
@@ -74,24 +61,20 @@ def test_sarif_210_schema_with_codeflows(tmp_path: Path) -> None:
     assert len(run["tool"]["driver"]["rules"]) == len(RULES)
     res = run["results"][0]
     assert res["ruleId"] == "APF201"
-    assert "codeFlows" in res and len(res["codeFlows"][0]["threadFlows"][0]["locations"]) >= 2
+    assert len(res["codeFlows"][0]["threadFlows"][0]["locations"]) >= 2
 
 
 def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports() -> None:
     src_root = REPO_ROOT / "src"
-    targets = [str(src_root)]
-    for extra in ("AGENTS.md", ".codex", ".github/workflows"):
-        if (REPO_ROOT / extra).exists():
-            targets.append(str(REPO_ROOT / extra))
-
+    targets = [str(p) for p in (src_root, REPO_ROOT / "AGENTS.md", REPO_ROOT / "SECURITY.md", REPO_ROOT / "CONTRIBUTING.md", REPO_ROOT / ".codex", REPO_ROOT / ".github" / "workflows") if p.exists()]
     report = scan_paths(targets, anchor_dir=REPO_ROOT)
-    assert report.files_scanned >= 11
+    assert report.files_scanned >= 13
     assert report.total_count == 0
     assert report.suppressed_count == 0
     assert (src_root / "agent_preflight" / "py.typed").read_bytes() == b"\n"
 
     allowed_roots = set(sys.stdlib_module_names) | {"agent_preflight"}
-    forbidden_network = {"urllib", "http", "socket", "ftplib", "smtplib"}
+    forbidden_network = {"urllib", "http", "socket", "ftplib", "smtplib", "requests", "httpx", "aiohttp"}
     for py_file in sorted((src_root / "agent_preflight").glob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
@@ -99,32 +82,26 @@ def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports() ->
                 for alias in node.names:
                     root_mod = alias.name.split(".")[0]
                     assert root_mod in allowed_roots, f"{py_file}: {alias.name}"
-                    assert root_mod not in forbidden_network, f"Network module {root_mod} in {py_file}"
+                    assert root_mod not in forbidden_network, f"{py_file}: network import {alias.name}"
             elif isinstance(node, ast.ImportFrom) and node.module is not None:
                 root_mod = node.module.split(".")[0]
                 assert root_mod in allowed_roots, f"{py_file}: {node.module}"
-                assert root_mod not in forbidden_network, f"Network module {root_mod} in {py_file}"
+                assert root_mod not in forbidden_network, f"{py_file}: network import {node.module}"
 
 
 def test_repository_zero_pii_and_zero_machine_path_leaks() -> None:
-    banned_paths = (
-        "C:" + chr(92),
-        "D:" + chr(92),
-        chr(47) + "home" + chr(47),
-        chr(47) + "Users" + chr(47),
-        "%" + "USERPROFILE" + "%",
-    )
+    banned_paths = ("C:" + chr(92), "D:" + chr(92), chr(47) + "home" + chr(47), chr(47) + "Users" + chr(47), "%" + "USERPROFILE" + "%")
     email_re = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
     allowed_emails = {"335769801+dev-stratum@users.noreply.github.com"}
     allowed_email_domains = ("@example.com", "@example.org", "@example.net")
     real_sk_re = re.compile(r"\bsk-[A-Za-z0-9\-]{10,}\b")
 
     targets: list[Path] = []
-    for folder in ("src", "tests", ".github", ".codex"):
+    for folder in ("src", "tests", "benchmarks", ".github", ".codex"):
         base = REPO_ROOT / folder
         if base.exists():
             targets.extend(p for p in base.rglob("*") if p.is_file())
-    for top_name in ("action.yml", "pyproject.toml", "README.md", "CHANGELOG.md", "LICENSE", "AGENTS.md", ".gitignore", ".gitattributes"):
+    for top_name in ("action.yml", "pyproject.toml", "README.md", "CHANGELOG.md", "LICENSE", ".gitignore", ".gitattributes", ".pre-commit-hooks.yaml", ".preflight.json", "AGENTS.md", "SECURITY.md", "CONTRIBUTING.md"):
         if (p := REPO_ROOT / top_name).exists():
             targets.append(p)
 

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 
 from agent_preflight.models import Category, Finding, RuleMetadata, Severity, TaintHop
 
@@ -18,7 +20,7 @@ _SUPPRESSION_RE = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class ModelRetirement:
-    """Lifecycle record for a retired or retiring OpenAI model."""
+    """Lifecycle record for a retired or retiring AI model."""
 
     model_id: str
     shutdown_date: str
@@ -60,9 +62,9 @@ MODEL_RETIREMENTS: dict[str, ModelRetirement] = {
     "o4-mini": ModelRetirement("o4-mini", "2026-10-23", "shutdown", "gpt-6.2-sol", Severity.ERROR),
     "gpt-4o-2024-05-13": ModelRetirement("gpt-4o-2024-05-13", "2026-10-23", "shutdown", "gpt-6.2-sol", Severity.ERROR),
     "gpt-image-1": ModelRetirement("gpt-image-1", "2026-10-23", "shutdown", "gpt-image-2.6-sunburst", Severity.ERROR),
-    "gpt-image-1-mini": ModelRetirement("gpt-image-1-mini", "2026-12-01", "imminent", "gpt-image-2.6-flare", Severity.ERROR),
-    "gpt-image-1.5": ModelRetirement("gpt-image-1.5", "2026-12-01", "imminent", "gpt-image-2.6-sunburst", Severity.ERROR),
-    "chatgpt-image-latest": ModelRetirement("chatgpt-image-latest", "2026-12-01", "imminent", "gpt-image-2.6-sunburst", Severity.ERROR),
+    "gpt-image-1-mini": ModelRetirement("gpt-image-1-mini", "2026-12-01", "shutdown", "gpt-image-2.6-flare", Severity.ERROR),
+    "gpt-image-1.5": ModelRetirement("gpt-image-1.5", "2026-12-01", "shutdown", "gpt-image-2.6-sunburst", Severity.ERROR),
+    "chatgpt-image-latest": ModelRetirement("chatgpt-image-latest", "2026-12-01", "shutdown", "gpt-image-2.6-sunburst", Severity.ERROR),
     "o3-pro": ModelRetirement("o3-pro", "2026-12-11", "imminent", "gpt-6.2-astra (or gpt-5.6-sol reasoning.mode=pro)", Severity.ERROR),
     "o3": ModelRetirement("o3", "2026-12-11", "imminent", "gpt-6.2-astra (or gpt-5.6-sol)", Severity.ERROR),
     "gpt-5-pro": ModelRetirement("gpt-5-pro", "2026-12-11", "imminent", "gpt-6.2-astra (or gpt-5.6-sol reasoning.mode=pro)", Severity.ERROR),
@@ -87,6 +89,18 @@ MODEL_RETIREMENTS: dict[str, ModelRetirement] = {
     "gpt-5.1": ModelRetirement("gpt-5.1", "2027-04-01", "deprecated", "gpt-6-sol or gpt-6.2-sol", Severity.WARNING),
     "gpt-5.3-codex": ModelRetirement("gpt-5.3-codex", "2027-04-01", "deprecated", "gpt-6-sol or gpt-6.2-astra", Severity.WARNING),
     "gpt-5.4-nano": ModelRetirement("gpt-5.4-nano", "2027-04-01", "deprecated", "gpt-6-luna or gpt-6.2-sol", Severity.WARNING),
+    # Anthropic Claude retired models (2025-2026)
+    "claude-3-5-sonnet": ModelRetirement("claude-3-5-sonnet", "2025-10-28", "shutdown", "claude-sonnet-4-6", Severity.ERROR),
+    "claude-3-5-sonnet-20240620": ModelRetirement("claude-3-5-sonnet-20240620", "2025-10-28", "shutdown", "claude-sonnet-4-6", Severity.ERROR),
+    "claude-3-5-sonnet-20241022": ModelRetirement("claude-3-5-sonnet-20241022", "2025-10-28", "shutdown", "claude-sonnet-4-6", Severity.ERROR),
+    "claude-3-opus": ModelRetirement("claude-3-opus", "2026-01-05", "shutdown", "claude-opus-4-6", Severity.ERROR),
+    "claude-3-opus-20240229": ModelRetirement("claude-3-opus-20240229", "2026-01-05", "shutdown", "claude-opus-4-6", Severity.ERROR),
+    "claude-3-5-haiku": ModelRetirement("claude-3-5-haiku", "2026-02-19", "shutdown", "claude-haiku-4-5", Severity.ERROR),
+    "claude-3-5-haiku-20241022": ModelRetirement("claude-3-5-haiku-20241022", "2026-02-19", "shutdown", "claude-haiku-4-5", Severity.ERROR),
+    "claude-3-7-sonnet": ModelRetirement("claude-3-7-sonnet", "2026-02-19", "shutdown", "claude-sonnet-4-6", Severity.ERROR),
+    "claude-3-7-sonnet-20250219": ModelRetirement("claude-3-7-sonnet-20250219", "2026-02-19", "shutdown", "claude-sonnet-4-6", Severity.ERROR),
+    "claude-3-haiku": ModelRetirement("claude-3-haiku", "2026-04-19", "shutdown", "claude-haiku-4-5", Severity.ERROR),
+    "claude-3-haiku-20240307": ModelRetirement("claude-3-haiku-20240307", "2026-04-19", "shutdown", "claude-haiku-4-5", Severity.ERROR),
 }
 
 RETIRED_API_ENDPOINTS: dict[str, tuple[str, str]] = {
@@ -111,10 +125,10 @@ RULE_TABLE_NAME_HINTS: tuple[str, ...] = (
 )
 
 RULES: dict[str, RuleMetadata] = {
-    "APF001": RuleMetadata("APF001", "ModelDeprecation", "Retired or imminently shutting down OpenAI model or endpoint", "Flags OpenAI models and endpoints shut down or scheduled for 2026-2027 shutdown.", Category.API_LIFECYCLE, Severity.ERROR, "8.0", "high", ("security", "openai-api", "deprecation"), "Migrate to an active GPT-6.2 model on the Responses API.", "CWE-477", "high"),
+    "APF001": RuleMetadata("APF001", "ModelDeprecation", "Retired or imminently shutting down AI model or endpoint", "Flags OpenAI and Anthropic models/endpoints shut down or scheduled for shutdown.", Category.API_LIFECYCLE, Severity.ERROR, "8.0", "high", ("security", "openai-api", "anthropic-api", "deprecation"), "Migrate to an active GPT-6.2 (Responses API) or Claude 4.5/4.6 model.", "CWE-477", "high"),
     "APF002": RuleMetadata("APF002", "ResponsesApiRequiredForTools", "Function tools passed to Chat Completions for Responses-only model", "GPT-6 Astra, GPT-6.1 Sol, and GPT-6.2 reject tool calling over v1/chat/completions; use v1/responses.", Category.RESPONSES_MIGRATION, Severity.ERROR, "8.5", "high", ("security", "openai-api", "gpt-6.2", "responses-api"), "Switch from chat.completions.create(..., tools=...) to responses.create(..., tools=...).", "CWE-20", "high"),
-    "APF003": RuleMetadata("APF003", "UnsupportedReasoningOrSamplingParam", "Rejected reasoning effort or unsupported sampling parameter on GPT-6.x", "GPT-6 and GPT-6.2 reject reasoning_effort='none'/'minimal' with HTTP 400; GPT-6.2 rejects temperature, top_p, logprobs, top_logprobs, and flex.", Category.RESPONSES_MIGRATION, Severity.ERROR, "8.0", "high", ("security", "openai-api", "gpt-6.2", "reasoning"), "Use reasoning={'effort': 'low'} and omit unsupported sampling/flex fields.", "CWE-20", "high"),
-    "APF004": RuleMetadata("APF004", "LegacyResponsesParameters", "Legacy Chat Completions parameters used in Responses or GPT-6.2 calls", "Detects legacy response_format (text.format), max_tokens (max_output_tokens), and messages (input).", Category.RESPONSES_MIGRATION, Severity.ERROR, "7.5", "high", ("security", "openai-api", "gpt-6.2", "responses-api"), "Replace response_format with text.format, max_tokens with max_output_tokens, and messages with input.", "CWE-477", "high"),
+    "APF003": RuleMetadata("APF003", "UnsupportedReasoningOrSamplingParam", "Rejected reasoning effort or unsupported sampling parameter", "GPT-6/6.2 reject reasoning_effort='none'/'minimal' and sampling/flex; Claude 4.6 deprecates output_format (use output_config.format).", Category.RESPONSES_MIGRATION, Severity.ERROR, "8.0", "high", ("security", "openai-api", "anthropic-api", "gpt-6.2"), "Use reasoning={'effort': 'low'} on GPT-6.2 or output_config={'format': ...} on Claude 4.6.", "CWE-20", "high"),
+    "APF004": RuleMetadata("APF004", "LegacyResponsesParameters", "Legacy parameters or missing required fields in Responses / Messages calls", "Detects legacy response_format, max_tokens, and messages on OpenAI Responses API, or missing max_tokens on Anthropic /v1/messages.", Category.RESPONSES_MIGRATION, Severity.ERROR, "7.5", "high", ("security", "openai-api", "anthropic-api", "responses-api"), "Use text.format, max_output_tokens, and input on OpenAI Responses; always set max_tokens on Anthropic Messages.", "CWE-477", "high"),
     "APF005": RuleMetadata("APF005", "HistoryPrefixMutation", "Mid-conversation history edit drops GPT-6.2 reasoning items", "Mutating, slicing, popping, or rewriting earlier turns invalidates the prefix and drops GPT-6.2 reasoning items.", Category.RESPONSES_MIGRATION, Severity.WARNING, "6.5", "medium", ("security", "openai-api", "gpt-6.2", "agent-state"), "Keep prior turns append-only; use append/push.", "CWE-664", "medium"),
     "APF006": RuleMetadata("APF006", "PromptCachePrefixBreaker", "Dynamic prefix, trailing instructions, or legacy cache param breaks caching", "Dynamic prefixes, top-level instructions, or legacy prompt_cache_retention break GPT-6.2 prompt cache hits.", Category.CACHE_AND_COST, Severity.WARNING, "5.5", "high", ("security", "performance", "prompt-cache", "gpt-6.2"), "Put static guidance in the first developer item in input and use prompt_cache_options={'ttl': '30m'}.", "CWE-400", "high"),
     "APF007": RuleMetadata("APF007", "ContextPricingCliff", "Context token configuration risks >272K GPT-6.2 pricing cliff", "Requests >272,000 input tokens double input/cache rates and multiply output rates 1.5x across the request.", Category.CACHE_AND_COST, Severity.WARNING, "5.0", "medium", ("security", "cost-control", "gpt-6.2"), "Cap input budgets at <=272,000 tokens.", "CWE-400", "medium"),
@@ -131,14 +145,14 @@ RULES: dict[str, RuleMetadata] = {
     "APF302": RuleMetadata("APF302", "HardcodedSecretInConfig", "Hardcoded API token or credential in MCP config, workflow, or skill", "Plaintext API keys, bearer tokens, or private key headers found in static config or CI workflow files.", Category.SUPPLY_CHAIN, Severity.ERROR, "9.1", "high", ("security", "secrets", "cwe-798"), "Inject credentials at runtime via secret references or environment variables.", "CWE-798", "high"),
     "APF303": RuleMetadata("APF303", "OverprivilegedMcpTransport", "Over-broad MCP filesystem root, shell wrapper, or plaintext HTTP transport", "MCP server config exposes root `/` filesystem access, wraps commands in `sh -c`/`cmd /c`, or connects over unencrypted `http://`.", Category.SUPPLY_CHAIN, Severity.ERROR, "8.1", "high", ("security", "mcp", "least-privilege", "cwe-732"), "Scope MCP roots to an explicit workspace subdirectory and require HTTPS + OAuth 2.1.", "CWE-732", "high"),
     "APF304": RuleMetadata("APF304", "InsecureGithubActionsWorkflow", "Unsafe GitHub Actions trigger, script injection, or unpinned action", "Workflow uses `pull_request_target` with PR checkout, interpolates untrusted `${{ github.event.* }}` inside `run:`, or omits action SHA pinning.", Category.SUPPLY_CHAIN, Severity.ERROR, "8.8", "high", ("security", "github-actions", "ci-cd", "cwe-829"), "Pass `${{ ... }}` via `env:`, avoid `pull_request_target` on untrusted PR code, and pin third-party actions to full commit SHAs.", "CWE-829", "high"),
-    "APF305": RuleMetadata("APF305", "McpToolPoisoningOrSkillInjection", "Hidden Unicode, HTML comment steering, or exfiltration in MCP/Skill metadata", "MCP descriptions, `SKILL.md`, or `AGENTS.md` contain invisible bidi/zero-width characters, hidden HTML comments, or prompt-injection/credential-exfiltration orders.", Category.SUPPLY_CHAIN, Severity.ERROR, "9.4", "high", ("security", "mcp", "prompt-injection", "tool-poisoning", "cwe-74"), "Strip invisible Unicode and hidden instructions; isolate untrusted MCP metadata from privileged tools.", "CWE-74", "high"),
+    "APF305": RuleMetadata("APF305", "McpToolPoisoningOrSkillInjection", "Hidden Unicode, HTML comment steering, or exfiltration in MCP/Skill metadata", "MCP descriptions, `SKILL.md`, `CLAUDE.md`, or `AGENTS.md` contain invisible bidi/zero-width characters, hidden HTML comments, or prompt-injection/exfiltration orders.", Category.SUPPLY_CHAIN, Severity.ERROR, "9.4", "high", ("security", "mcp", "prompt-injection", "tool-poisoning", "cwe-74"), "Strip invisible Unicode and hidden instructions; isolate untrusted MCP metadata from privileged tools.", "CWE-74", "high"),
 }
 
 
 def normalize_model_id(raw_model: str) -> str:
     """Normalize provider and fine-tune model identifiers."""
     text = raw_model.strip().lower()
-    for prefix in ("openai:chat:", "openai:responses:", "openai/"):
+    for prefix in ("openai:chat:", "openai:responses:", "openai/", "anthropic/", "anthropic:"):
         if text.startswith(prefix):
             text = text[len(prefix) :]
     if text.startswith("ft:"):
@@ -152,11 +166,39 @@ def strip_date_suffix(model_id: str) -> str:
     return _DATE_SUFFIX_RE.sub("", model_id)
 
 
-def match_retired_model(raw_model: str) -> ModelRetirement | None:
+def resolve_retirement_status(retirement: ModelRetirement, reference_date: date | None = None) -> tuple[str, Severity]:
+    """Resolve lifecycle status and severity dynamically against reference_date (default: today)."""
+    today = reference_date or date.today()
+    try:
+        cutoff = date.fromisoformat(retirement.shutdown_date)
+    except ValueError:
+        return retirement.status, retirement.severity
+    if today >= cutoff:
+        return "shutdown", Severity.ERROR
+    if (cutoff - today).days <= 30:
+        return "imminent", Severity.ERROR
+    return "deprecated", Severity.WARNING
+
+
+def match_retired_model(
+    raw_model: str,
+    extra_retirements: Mapping[str, ModelRetirement] | None = None,
+    reference_date: date | None = None,
+) -> ModelRetirement | None:
+    """Return date-resolved retirement metadata if raw_model matches any retired/retiring model."""
     normalized = normalize_model_id(raw_model)
-    if normalized in MODEL_RETIREMENTS:
-        return MODEL_RETIREMENTS[normalized]
-    return MODEL_RETIREMENTS.get(strip_date_suffix(normalized))
+    base = strip_date_suffix(normalized)
+    record: ModelRetirement | None = None
+    if extra_retirements:
+        record = extra_retirements.get(normalized) or extra_retirements.get(base)
+    if record is None:
+        record = MODEL_RETIREMENTS.get(normalized) or MODEL_RETIREMENTS.get(base)
+    if record is None:
+        return None
+    status, sev = resolve_retirement_status(record, reference_date=reference_date)
+    if status == record.status and sev is record.severity:
+        return record
+    return ModelRetirement(record.model_id, record.shutdown_date, status, record.replacement, sev)
 
 
 def is_responses_only_tool_model(raw_model: str) -> bool:
@@ -177,6 +219,10 @@ def is_gpt62_model(raw_model: str) -> bool:
 
 def is_gpt6_family(raw_model: str) -> bool:
     return strip_date_suffix(normalize_model_id(raw_model)).startswith("gpt-6")
+
+
+def is_anthropic_model(raw_model: str) -> bool:
+    return normalize_model_id(raw_model).startswith("claude-")
 
 
 def is_rule_table_identifier(name: str) -> bool:
