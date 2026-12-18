@@ -1033,7 +1033,7 @@ class _PolyglotAuditor:
                     self._emit("APF101", f"Rust {dotted}() constructed without .timeout(...) (may hang indefinitely).", tok, severity_override=Severity.WARNING)
 
         if self.lang in ("go", "rust") and dotted.endswith("WithModel") and args and (m_str := self._resolve_str_tokens(args[0])) is not None:
-            self._check_model(m_str, args[0], extra_lines=(tok.line,))
+            self._check_model(m_str, args[0][0], extra_lines=(tok.line,))
 
 
 def scan_clike_source(
