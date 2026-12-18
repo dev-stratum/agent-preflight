@@ -1,5 +1,8 @@
 * text=auto eol=lf
 *.py text eol=lf
+*.ts text eol=lf
+*.go text eol=lf
+*.rs text eol=lf
 *.typed text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
@@ -7,3 +10,4 @@
 *.md text eol=lf
 tests/** linguist-detectable=false
 benchmarks/** linguist-detectable=false
+examples/** linguist-documentation=false linguist-detectable=true
