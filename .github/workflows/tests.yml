@@ -39,7 +39,7 @@ jobs:
         run: python benchmarks/evaluate.py --strict
       - name: Dogfood agent-preflight strictly on src, docs, skills, and workflows
         shell: bash
-        run: python -m agent_preflight.cli src AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows --fail-on warning --sarif-out dogfood.sarif
+        run: python -m agent_preflight.cli src examples AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows --fail-on warning --sarif-out dogfood.sarif
 
   action-smoke-test:
     name: Composite Action (${{ matrix.os }})

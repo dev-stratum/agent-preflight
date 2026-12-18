@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from agent_preflight.cli import scan_paths
 from benchmarks.evaluate import evaluate_corpus
 
 BENCH_DIR = Path(__file__).resolve().parent.parent / "benchmarks"
@@ -14,3 +15,10 @@ def test_polyglot_benchmark_precision_and_recall() -> None:
     assert metrics.false_negatives == 0
     assert metrics.precision == 1.0
     assert metrics.recall == 1.0
+
+
+def test_examples_scan_with_zero_findings() -> None:
+    examples_dir = BENCH_DIR.parent / "examples"
+    report = scan_paths([str(examples_dir)], anchor_dir=BENCH_DIR.parent)
+    assert report.files_scanned == 3
+    assert report.total_count == 0

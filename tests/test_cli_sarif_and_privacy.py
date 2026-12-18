@@ -97,7 +97,7 @@ def test_repository_zero_pii_and_zero_machine_path_leaks() -> None:
     real_sk_re = re.compile(r"\bsk-[A-Za-z0-9\-]{10,}\b")
 
     targets: list[Path] = []
-    for folder in ("src", "tests", "benchmarks", ".github", ".codex"):
+    for folder in ("src", "tests", "benchmarks", "examples", ".github", ".codex"):
         base = REPO_ROOT / folder
         if base.exists():
             targets.extend(p for p in base.rglob("*") if p.is_file())
