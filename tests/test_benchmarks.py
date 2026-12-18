@@ -17,8 +17,8 @@ def test_polyglot_benchmark_precision_and_recall() -> None:
     assert metrics.recall == 1.0
 
 
-def test_examples_scan_with_zero_findings() -> None:
-    examples_dir = BENCH_DIR.parent / "examples"
-    report = scan_paths([str(examples_dir)], anchor_dir=BENCH_DIR.parent)
+def test_integrations_scan_with_zero_findings() -> None:
+    integrations_dir = BENCH_DIR.parent / "integrations"
+    report = scan_paths([str(integrations_dir)], anchor_dir=BENCH_DIR.parent)
     assert report.files_scanned == 3
     assert report.total_count == 0
