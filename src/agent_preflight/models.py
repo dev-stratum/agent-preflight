@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-TOOL_VERSION = "0.3.0"
+TOOL_VERSION = "0.3.1"
 
 
 class Severity(str, Enum):
@@ -62,7 +62,7 @@ class RuleMetadata:
     default_severity: Severity
     cwe_id: str | None = None
     confidence: str = "medium"
-    help_uri: str = "https://github.com/dev-stratum/agent-preflight#what-v030-checks-23-rules"
+    help_uri: str = "https://github.com/dev-stratum/agent-preflight#what-it-checks-23-rules"
 
 
 @dataclass(frozen=True)

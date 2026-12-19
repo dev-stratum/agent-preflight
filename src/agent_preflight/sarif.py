@@ -32,11 +32,12 @@ CODEX_CSV_HEADERS: tuple[str, ...] = (
     "end_line",
 )
 
+_SCAN_ID_RE = re.compile(r"^cs_[a-f0-9]{24}$")
 _FINDING_ID_RE = re.compile(r"^csf_[a-f0-9]{24}$")
 _OCCURRENCE_ID_RE = re.compile(r"^occ_[a-f0-9]{24}$")
 _RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 _FINGERPRINT_RE = re.compile(r"^codex-security/v1:sha256:[a-f0-9]{64}$")
-_ALLOWED_CODEX_SEVERITY: frozenset[str] = frozenset({"critical", "high", "medium", "low", "info"})
+_ALLOWED_CODEX_SEVERITY: frozenset[str] = frozenset({"critical", "high", "medium", "low", "informational"})
 _ALLOWED_CODEX_CONFIDENCE: frozenset[str] = frozenset({"high", "medium", "low"})
 _ALLOWED_CODEX_STATUS: frozenset[str] = frozenset({"open", "closed", "resolved", "dismissed"})
 _CRITICAL_CWES: frozenset[str] = frozenset({"CWE-78", "CWE-94", "CWE-89", "CWE-798", "CWE-77"})
@@ -62,11 +63,22 @@ def _finding_fingerprint(item: Finding, rel_path: str) -> str:
     return _sha256_hex(f"{item.rule_id}|{rel_path}|{item.snippet.strip()}")
 
 
-def _codex_ids(item: Finding, rel_path: str) -> tuple[str, str, str]:
-    fp_hex = _sha256_hex(f"{item.rule_id}|{rel_path}|{item.line}|{item.snippet.strip()}")
-    finding_hex = _sha256_hex(f"finding|{item.rule_id}|{rel_path}|{item.snippet.strip()}")[:24]
-    occ_hex = _sha256_hex(f"occ|{item.rule_id}|{rel_path}|{item.line}|{item.column}|{fp_hex}")[:24]
-    return (f"csf_{finding_hex}", f"occ_{occ_hex}", f"codex-security/v1:sha256:{fp_hex}")
+def _codex_anchor(item: Finding, rel_path: str) -> str:
+    path_slug = re.sub(r"[^a-z0-9._/-]+", "-", rel_path.lower()).strip("-./") or "file"
+    evidence_hash = _sha256_hex(item.snippet.strip())[:12]
+    raw_anchor = f"{item.rule_id.lower()}/{path_slug}/{evidence_hash}"
+    clean_anchor = re.sub(r"[^a-z0-9._/-]+", "-", raw_anchor).strip("-./")
+    return clean_anchor or item.rule_id.lower()
+
+
+def _codex_ids(item: Finding, rel_path: str) -> tuple[str, str, str, str]:
+    rule_slug = f"agent-preflight/{item.rule_id.lower()}"
+    anchor = _codex_anchor(item, rel_path)
+    # Line numbers are excluded from primary identity so moving unchanged lines preserves findingId & fingerprint.
+    fp_hex = _sha256_hex(f"{rule_slug}|{rel_path}|{anchor}")
+    finding_hex = _sha256_hex(f"finding|{rule_slug}|{rel_path}|{anchor}")[:24]
+    occ_hex = _sha256_hex(f"occ|{rule_slug}|{rel_path}|{item.line}|{item.column}|{fp_hex}")[:24]
+    return (f"csf_{finding_hex}", f"occ_{occ_hex}", anchor, f"codex-security/v1:sha256:{fp_hex}")
 
 
 def _codex_severity(item: Finding) -> str:
@@ -200,9 +212,11 @@ def sarif_to_json(sarif_doc: dict[str, object]) -> str:
 def build_codex_findings_json(report: ScanReport, repo_root: Path | None = None) -> dict[str, object]:
     """Build a JSON payload conforming to openai/codex-security findings.schema.json v1.0."""
     items: list[dict[str, object]] = []
+    primary_fps: list[str] = []
     for item in report.findings:
         rel_path = _normalize_rel_path(item.file_path, repo_root)
-        csf_id, occ_id, primary_fp = _codex_ids(item, rel_path)
+        csf_id, occ_id, anchor, primary_fp = _codex_ids(item, rel_path)
+        primary_fps.append(primary_fp)
         meta = RULES.get(item.rule_id)
         title = meta.short_description if meta is not None else item.rule_id
         conf_level, conf_rationale = _codex_confidence(item)
@@ -211,6 +225,7 @@ def build_codex_findings_json(report: ScanReport, repo_root: Path | None = None)
             "findingId": csf_id,
             "occurrenceId": occ_id,
             "ruleId": f"agent-preflight/{item.rule_id.lower()}",
+            "identity": {"anchor": anchor},
             "title": title,
             "summary": item.message,
             "severity": {"level": _codex_severity(item)},
@@ -226,9 +241,11 @@ def build_codex_findings_json(report: ScanReport, repo_root: Path | None = None)
             ],
             "remediation": item.remediation or "Review flagged call and apply the safe API or sanitizer.",
         })
+    scan_hex = _sha256_hex("|".join(sorted(primary_fps)) if primary_fps else "empty-scan")[:24]
     return {
         "documentType": "codex-security.findings",
         "schemaVersion": "1.0",
+        "scanId": f"cs_{scan_hex}",
         "findings": items,
     }
 
@@ -240,6 +257,9 @@ def validate_codex_findings_json(doc: dict[str, object]) -> list[str]:
         errs.append("documentType must equal 'codex-security.findings'")
     if doc.get("schemaVersion") != "1.0":
         errs.append("schemaVersion must equal '1.0'")
+    scan_id = doc.get("scanId")
+    if scan_id is not None and (not isinstance(scan_id, str) or not _SCAN_ID_RE.match(scan_id)):
+        errs.append(f"scanId invalid: {scan_id!r}")
     findings_raw = doc.get("findings")
     if not isinstance(findings_raw, list):
         errs.append("findings must be a list")
@@ -257,6 +277,13 @@ def validate_codex_findings_json(doc: dict[str, object]) -> list[str]:
         rid = entry.get("ruleId")
         if not isinstance(rid, str) or not _RULE_ID_RE.match(rid):
             errs.append(f"findings[{idx}].ruleId invalid: {rid!r}")
+        ident = entry.get("identity")
+        if (
+            not isinstance(ident, dict)
+            or not isinstance(ident.get("anchor"), str)
+            or not _RULE_ID_RE.match(ident["anchor"])
+        ):
+            errs.append(f"findings[{idx}].identity.anchor invalid")
         for req_str in ("title", "summary", "remediation"):
             val = entry.get(req_str)
             if not isinstance(val, str) or not val.strip():
@@ -307,7 +334,7 @@ def build_codex_csv(report: ScanReport, repo_root: Path | None = None) -> str:
     writer.writerow(CODEX_CSV_HEADERS)
     for item in report.findings:
         rel_path = _normalize_rel_path(item.file_path, repo_root)
-        csf_id, occ_id, _ = _codex_ids(item, rel_path)
+        csf_id, occ_id, _anchor, _fp = _codex_ids(item, rel_path)
         meta = RULES.get(item.rule_id)
         title = meta.short_description if meta is not None else item.rule_id
         conf_level, _ = _codex_confidence(item)

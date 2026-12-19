@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-release:
+    name: Verify and publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify release quality gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" mypy
+          pytest -v
+          mypy --strict src
+          python benchmarks/evaluate.py --strict
+          python -m agent_preflight --fail-on note --format text src integrations AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
+
+      - name: Create GitHub Release from CHANGELOG
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; leaving it untouched."
+            exit 0
+          fi
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(rf"^## \[{re.escape(ver)}\][^
+]*
+(.*?)(?=^## \[|\Z)", re.MULTILINE | re.DOTALL)
+          hit = pattern.search(text)
+          if hit is None:
+              notes = f"Release {tag}."
+          else:
+              notes = hit.group(1).strip()
+          out_file = Path(os.environ["RUNNER_TEMP"]) / "release_notes.md"
+          out_file.write_text(notes + "
+", encoding="utf-8")
+          PY
+          gh release create "${TAG}" --title "${TAG}" --notes-file "${RUNNER_TEMP}/release_notes.md" --verify-tag

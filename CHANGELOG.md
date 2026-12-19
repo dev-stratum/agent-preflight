@@ -2,6 +2,18 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.3.1] - 2026-12-19
+
+### Fixed
+- Added required `identity.anchor` (line-number-independent slug) and deterministic `scanId` (`cs_<24 hex>`) to `codex-json` output to match live `openai/codex-security` `findings.schema.json` v1.0.
+- Aligned `codex-json` / `codex-csv` primary fingerprint identity to exclude line numbers so moving an unchanged finding line preserves `findingId`, `identity.anchor`, and `fingerprints.primary` while updating `occurrenceId`.
+- Corrected validator severity enum from `"info"` to `"informational"` to match the live Codex Security schema.
+- Fixed `codex-security scan import` CLI syntax in `README.md` and `AGENTS.md` to use positional filenames (`codex-security scan import codex-findings.csv` and `codex-security scan import codex-findings.json --json`).
+- Updated `README.md` SARIF upload Action snippet to use `if: ${{ !cancelled() }}`, updated install/action/pre-commit tags to `v0.3.1`, and made the rule catalog heading anchor timeless (`#what-it-checks-23-rules`).
+
+### Added
+- `.github/workflows/release.yml`: Automated, zero-third-party-action GitHub Release workflow on `v*` tags that runs tests, `mypy --strict`, benchmarks, and dogfooding before publishing release notes directly from `CHANGELOG.md`.
+
 ## [0.3.0] - 2026-12-19
 
 ### Breaking Fixes

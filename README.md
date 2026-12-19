@@ -10,7 +10,7 @@
 
 It ships zero runtime dependencies (`dependencies = []`, strictly Python 3.10+ standard library — no `tomli` workaround needed on Python 3.10), zero telemetry, and zero outbound network imports inside `src/`.
 
-## What v0.3.0 Checks (23 Rules)
+## What It Checks (23 Rules)
 
 | Range | Focus |
 | :--- | :--- |
@@ -35,13 +35,13 @@ It ships zero runtime dependencies (`dependencies = []`, strictly Python 3.10+ s
 Install directly from GitHub (no third-party package registries required):
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.3.0
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.3.1
 ```
 
 Or run as a GitHub Composite Action:
 
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.3.0
+- uses: dev-stratum/agent-preflight@v0.3.1
   with:
     paths: "."
     format: "sarif"
@@ -50,7 +50,7 @@ Or run as a GitHub Composite Action:
     fail-on: "error"
 
 - uses: github/codeql-action/upload-sarif@v4
-  if: always()
+  if: ${{ !cancelled() }}
   with:
     sarif_file: "agent-preflight.sarif"
 ```
@@ -63,9 +63,10 @@ agent-preflight --format codex-csv --verify-codex-schema . > codex-findings.csv
 agent-preflight --format codex-json --verify-codex-schema . > codex-findings.json
 
 # Import directly into openai/codex-security
-codex-security scan import --csv codex-findings.csv
-codex-security scan import --json codex-findings.json
+codex-security scan import codex-findings.csv
+codex-security scan import codex-findings.json --json
 codex-security publish scan --to cloud --csv codex-findings.csv --dry-run
+# Note: external vendor evidence imports (publish findings) require CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS=1.
 
 # Or ingest SARIF 2.1.0 uploaded to GitHub Code Scanning
 npx @openai/codex-security import github
@@ -88,7 +89,7 @@ Configuration is loaded automatically by walking up from the current directory t
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.3.0
+    rev: v0.3.1
     hooks:
       - id: agent-preflight
 ```

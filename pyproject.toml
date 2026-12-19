@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-preflight"
-version = "0.3.0"
+version = "0.3.1"
 description = "Zero-dependency polyglot security, taint, codemod, MCP 2026-07-28, and OpenAI/Anthropic migration verification suite."
 readme = "README.md"
 license = "MIT"

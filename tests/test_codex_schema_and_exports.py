@@ -66,9 +66,47 @@ def test_codex_json_matches_live_v1_schema() -> None:
     assert validate_codex_findings_json(doc) == []
     assert doc["documentType"] == "codex-security.findings"
     assert doc["schemaVersion"] == "1.0"
+    scan_id = doc["scanId"]
+    assert isinstance(scan_id, str) and scan_id.startswith("cs_") and len(scan_id) == 27
     findings = doc["findings"]
     assert isinstance(findings, list) and len(findings) == 1
-    assert findings[0]["ruleId"] == "agent-preflight/apf201"
+    f0 = findings[0]
+    assert f0["ruleId"] == "agent-preflight/apf201"
+    assert isinstance(f0["identity"], dict) and f0["identity"]["anchor"].startswith("apf201/")
+
+    # Moving an unchanged evidence line must keep findingId/anchor/primary fingerprint stable.
+    moved = _sample_report()
+    orig = moved.findings[0]
+    moved.findings = [
+        Finding(
+            rule_id=orig.rule_id,
+            severity=orig.severity,
+            category=orig.category,
+            message=orig.message,
+            file_path=orig.file_path,
+            line=42,
+            column=orig.column,
+            end_line=42,
+            snippet=orig.snippet,
+            remediation=orig.remediation,
+            cwe_id=orig.cwe_id,
+            confidence=orig.confidence,
+            taint_hops=orig.taint_hops,
+        )
+    ]
+    moved_f0 = build_codex_findings_json(moved)["findings"][0]  # type: ignore[index]
+    assert moved_f0["findingId"] == f0["findingId"]
+    assert moved_f0["identity"] == f0["identity"]
+    assert moved_f0["fingerprints"] == f0["fingerprints"]
+    assert moved_f0["occurrenceId"] != f0["occurrenceId"]
+
+    # Validator must accept "informational" and reject legacy "info".
+    valid_info = build_codex_findings_json(_sample_report())
+    valid_info["findings"][0]["severity"]["level"] = "informational"  # type: ignore[index]
+    assert validate_codex_findings_json(valid_info) == []
+    bad_info = build_codex_findings_json(_sample_report())
+    bad_info["findings"][0]["severity"]["level"] = "info"  # type: ignore[index]
+    assert validate_codex_findings_json(bad_info) != []
 
 
 def test_sarif_codeflows_and_github_and_markdown_pr() -> None:

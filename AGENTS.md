@@ -23,7 +23,7 @@ This repository hosts `agent-preflight`, a zero-dependency, offline Python 3.10+
 - `src/agent_preflight/js_scanner.py` — Compatibility shim delegating to `polyglot_scanner.py`.
 - `src/agent_preflight/manifest_scanner.py` — MCP config, `codex.toml`, `SKILL.md`/`AGENTS.md`/`CLAUDE.md`, and GitHub Actions YAML security scanner.
 - `src/agent_preflight/codemod.py` — AST/token-span codemods (comments and string literals are never rewritten).
-- `src/agent_preflight/sarif.py` — SARIF 2.1.0, live `openai/codex-security` 13-column CSV & `codex-security.findings` v1.0 JSON exporters + schema validators, and `markdown-pr` formatter.
+- `src/agent_preflight/sarif.py` — SARIF 2.1.0, live `openai/codex-security` 13-column CSV & `codex-security.findings` v1.0 JSON exporters (`scanId`, line-independent `identity.anchor`, `informational` enum) + schema validators, and `markdown-pr` formatter.
 - `src/agent_preflight/stream_gate.py` — Runtime `StreamToolCallGate`, `guard_tool_stream`, and `McpToolFirewall` (turn-by-turn delayed rug-pull detection + HMAC state-handle binding).
 - `src/agent_preflight/cli.py` — CLI entry point with parent-walk `.preflight.json`, hunk-level `--diff`/`--staged`, `--baseline`, `--fix`, and `--verify-codex-schema`.
 
@@ -40,4 +40,4 @@ python -m agent_preflight --format codex-json --verify-codex-schema --fail-on no
 ## Codex Security Interoperability
 
 - Upload SARIF 2.1.0 to GitHub Code Scanning via `github/codeql-action/upload-sarif@v4` and pull via `npx @openai/codex-security import github`.
-- Import `agent-preflight --format codex-csv` or `--format codex-json` directly with `codex-security scan import --csv` / `--json` or `codex-security publish scan --to cloud --csv --dry-run`.
+- Import `agent-preflight --format codex-csv` or `--format codex-json` directly with `codex-security scan import codex-findings.csv`, `codex-security scan import codex-findings.json --json`, or `codex-security publish scan --to cloud --csv codex-findings.csv --dry-run`.
