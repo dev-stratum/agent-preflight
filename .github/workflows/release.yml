@@ -2,7 +2,8 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*"
 
 permissions:
   contents: write
@@ -50,22 +51,25 @@ jobs:
           fi
           python - <<'PY'
           import os
-          import re
           from pathlib import Path
 
           tag = os.environ["TAG"]
           ver = tag.lstrip("v")
-          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          pattern = re.compile(rf"^## \[{re.escape(ver)}\][^
-]*
-(.*?)(?=^## \[|\Z)", re.MULTILINE | re.DOTALL)
-          hit = pattern.search(text)
-          if hit is None:
-              notes = f"Release {tag}."
-          else:
-              notes = hit.group(1).strip()
+          header_prefix = "## [" + ver + "]"
+          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          captured = []
+          inside = False
+          for line in lines:
+              if line.startswith("## ["):
+                  if inside:
+                      break
+                  if line.startswith(header_prefix):
+                      inside = True
+                      continue
+              elif inside:
+                  captured.append(line)
+          notes = "\n".join(captured).strip() or ("Release " + tag + ".")
           out_file = Path(os.environ["RUNNER_TEMP"]) / "release_notes.md"
-          out_file.write_text(notes + "
-", encoding="utf-8")
+          out_file.write_text(notes + "\n", encoding="utf-8")
           PY
           gh release create "${TAG}" --title "${TAG}" --notes-file "${RUNNER_TEMP}/release_notes.md" --verify-tag
