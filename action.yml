@@ -1,56 +1,65 @@
 name: "agent-preflight"
-description: "Zero-dependency OpenAI API migration and agent reliability pre-flight scanner with SARIF 2.1.0 reporting."
+description: "Zero-dependency polyglot security, taint, MCP 2026-07-28, and OpenAI/Anthropic migration verification gate."
 author: "dev-stratum"
 branding:
   icon: "shield"
   color: "blue"
 
 inputs:
-  path:
-    description: "File(s) or directory path(s) to scan (space-separated)."
+  paths:
+    description: "Space-separated repository-relative paths to scan."
     required: false
     default: "."
   format:
-    description: "Primary stdout report format: text, json, sarif, or github."
+    description: "Output format: text, json, sarif, github, codex-csv, codex-json, or markdown-pr."
     required: false
     default: "github"
-  sarif-file:
-    description: "Optional output path to write a SARIF 2.1.0 JSON report (set empty to disable)."
-    required: false
-    default: "agent-preflight.sarif"
   fail-on:
-    description: "Minimum severity threshold to fail the step: error, warning, note, or none."
+    description: "Minimum severity that fails the job: error, warning, note, or none."
     required: false
     default: "error"
+  sarif-out:
+    description: "Optional path to write a SARIF 2.1.0 report alongside stdout output."
+    required: false
+    default: ""
+  baseline:
+    description: "Optional path to a baseline JSON file suppressing acknowledged findings."
+    required: false
+    default: ""
   exclude:
-    description: "Comma-separated directory names or glob patterns to exclude."
+    description: "Optional comma-separated path segments or glob fragments to exclude."
     required: false
     default: ""
   disable:
-    description: "Comma-separated rule IDs to skip (e.g., APF007,APF103)."
+    description: "Optional comma-separated rule IDs to disable."
+    required: false
+    default: ""
+  diff-ref:
+    description: "Optional git ref for hunk-level PR diff scanning (e.g. origin/main)."
     required: false
     default: ""
   python-version:
-    description: "Python version used to run agent-preflight."
+    description: "Python version to configure via actions/setup-python@v5."
     required: false
     default: "3.12"
+  verify-codex-schema:
+    description: "Validate exported codex-csv/codex-json against the live Codex Security schema."
+    required: false
+    default: "false"
 
 outputs:
   findings-count:
-    description: "Total non-suppressed findings detected."
-    value: ${{ steps.scan.outputs.findings-count }}
-  errors-count:
+    description: "Total findings emitted after baseline and diff filtering."
+    value: ${{ steps.scan.outputs.findings_count }}
+  error-count:
     description: "Number of error-severity findings."
-    value: ${{ steps.scan.outputs.errors-count }}
-  warnings-count:
+    value: ${{ steps.scan.outputs.error_count }}
+  warning-count:
     description: "Number of warning-severity findings."
-    value: ${{ steps.scan.outputs.warnings-count }}
+    value: ${{ steps.scan.outputs.warning_count }}
   files-scanned:
-    description: "Total Python, TypeScript, and JavaScript files audited."
-    value: ${{ steps.scan.outputs.files-scanned }}
-  sarif-file:
-    description: "Path to generated SARIF 2.1.0 report, if requested."
-    value: ${{ steps.scan.outputs.sarif-file }}
+    description: "Number of files scanned."
+    value: ${{ steps.scan.outputs.files_scanned }}
 
 runs:
   using: "composite"
@@ -65,40 +74,49 @@ runs:
       shell: bash
       env:
         APF_ACTION_PATH: ${{ github.action_path }}
-        INPUT_PATH: ${{ inputs.path }}
-        INPUT_FORMAT: ${{ inputs.format }}
-        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
-        INPUT_FAIL_ON: ${{ inputs.fail-on }}
-        INPUT_EXCLUDE: ${{ inputs.exclude }}
-        INPUT_DISABLE: ${{ inputs.disable }}
+        APF_PATHS: ${{ inputs.paths }}
+        APF_FORMAT: ${{ inputs.format }}
+        APF_FAIL_ON: ${{ inputs.fail-on }}
+        APF_SARIF_OUT: ${{ inputs.sarif-out }}
+        APF_BASELINE: ${{ inputs.baseline }}
+        APF_EXCLUDE: ${{ inputs.exclude }}
+        APF_DISABLE: ${{ inputs.disable }}
+        APF_DIFF_REF: ${{ inputs.diff-ref }}
+        APF_VERIFY_CODEX: ${{ inputs.verify-codex-schema }}
       run: |
         set -euo pipefail
-        ACTION_SRC="${APF_ACTION_PATH}/src"
-        if [ "${RUNNER_OS:-}" = "Windows" ]; then
+        if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
           SEP=";"
         else
-          case "$(uname -s)" in
-            MINGW*|MSYS*|CYGWIN*) SEP=";" ;;
-            *) SEP=":" ;;
-          esac
+          SEP=":"
         fi
-        if [ -n "${PYTHONPATH:-}" ]; then
-          export PYTHONPATH="${ACTION_SRC}${SEP}${PYTHONPATH}"
-        else
-          export PYTHONPATH="${ACTION_SRC}"
+        export PYTHONPATH="${APF_ACTION_PATH}/src${PYTHONPATH:+${SEP}${PYTHONPATH}}"
+
+        ARGS=(
+          "--format" "${APF_FORMAT}"
+          "--fail-on" "${APF_FAIL_ON}"
+        )
+        if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+          ARGS+=("--github-output" "${GITHUB_OUTPUT}")
         fi
-        CMD_ARGS=(--format "${INPUT_FORMAT}" --fail-on "${INPUT_FAIL_ON}")
-        if [ -n "${GITHUB_OUTPUT:-}" ]; then
-          CMD_ARGS+=(--github-output "${GITHUB_OUTPUT}")
+        if [[ -n "${APF_SARIF_OUT}" ]]; then
+          ARGS+=("--sarif-out" "${APF_SARIF_OUT}")
         fi
-        if [ -n "${INPUT_SARIF_FILE}" ]; then
-          CMD_ARGS+=(--sarif-out "${INPUT_SARIF_FILE}")
+        if [[ -n "${APF_BASELINE}" ]]; then
+          ARGS+=("--baseline" "${APF_BASELINE}")
         fi
-        if [ -n "${INPUT_EXCLUDE}" ]; then
-          CMD_ARGS+=(--exclude "${INPUT_EXCLUDE}")
+        if [[ -n "${APF_EXCLUDE}" ]]; then
+          ARGS+=("--exclude" "${APF_EXCLUDE}")
         fi
-        if [ -n "${INPUT_DISABLE}" ]; then
-          CMD_ARGS+=(--disable "${INPUT_DISABLE}")
+        if [[ -n "${APF_DISABLE}" ]]; then
+          ARGS+=("--disable" "${APF_DISABLE}")
         fi
-        IFS=' ' read -r -a TARGET_PATHS <<< "${INPUT_PATH}"
-        python -m agent_preflight.cli "${CMD_ARGS[@]}" "${TARGET_PATHS[@]}"
+        if [[ -n "${APF_DIFF_REF}" ]]; then
+          ARGS+=("--diff" "${APF_DIFF_REF}")
+        fi
+        if [[ "${APF_VERIFY_CODEX}" == "true" ]]; then
+          ARGS+=("--verify-codex-schema")
+        fi
+
+        IFS=' ' read -r -a TARGET_PATHS <<< "${APF_PATHS}"
+        python -m agent_preflight "${ARGS[@]}" "${TARGET_PATHS[@]}"

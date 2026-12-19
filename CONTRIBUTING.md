@@ -1,17 +1,32 @@
-# Contributing to `agent-preflight`
+# Contributing
 
-Thank you for helping strengthen open-source AI and MCP security tooling.
+Contributions that improve detection accuracy, eliminate false positives, strengthen zero-dependency parsers, or add real-world benchmark cases are welcome.
 
-## Core Design Constraints
-- **Zero Runtime Dependencies:** `src/agent_preflight/` must use strictly the Python 3.10+ Standard Library (`dependencies = []`).
-- **Zero Network / Telemetry:** Do not add outbound HTTP clients, update checkers, or analytics.
-- **Cross-OS Determinism:** All paths in findings, SARIF 2.1.0, and exports must normalize to POSIX `/`, and all code must pass on Ubuntu, macOS, and Windows across Python 3.10–3.13.
+## Local Setup
 
-## Pull Request Checklist
 ```bash
+git clone https://github.com/dev-stratum/agent-preflight.git
+cd agent-preflight
 python -m pip install -e ".[dev]" mypy
-python -m pytest -v
-python -m mypy --strict src
-python benchmarks/evaluate.py --strict
-python -m agent_preflight.cli src AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows --fail-on warning
 ```
+
+## Required Checks Before Opening a Pull Request
+
+```bash
+pytest -v
+mypy --strict src
+python benchmarks/evaluate.py --strict
+python -m agent_preflight --fail-on note src integrations AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
+```
+
+## Engineering Rules
+
+1. **Zero runtime dependencies**: Python 3.10+ standard library only inside `src/agent_preflight/` (no `tomllib`, `StrEnum`, `Self`, or `datetime.UTC`).
+2. **Zero network/telemetry imports**: Offline-only execution is enforced by AST tests in `tests/test_cli_sarif_and_privacy.py`.
+3. **Rule stability**: Keep existing rule IDs (`APF001`–`APF306`) stable. Every new check needs both vulnerable and clean benchmark coverage proving false-positive resistance.
+4. **Privacy hygiene**: Never commit real names, personal emails, local absolute paths, or live API keys. Use RFC 2606 `@example.com` addresses and synthetic dummy tokens.
+5. **Line endings**: Keep LF line endings across all files (enforced via `.gitattributes`). `src/agent_preflight/py.typed` must remain a single `\n` byte.
+
+## Reporting False Positives or Stale Dates
+
+Open an issue with the rule ID, minimal sanitized snippet, language version, and primary vendor documentation reference so the rule and benchmark suite can be updated together.

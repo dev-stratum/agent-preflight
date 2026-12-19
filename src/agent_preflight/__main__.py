@@ -1,8 +1,8 @@
-from __future__ import annotations
+"""Module execution entry point for `python -m agent_preflight`."""
 
-import sys
+from __future__ import annotations
 
 from agent_preflight.cli import main
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

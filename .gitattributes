@@ -1,13 +1,30 @@
 * text=auto eol=lf
 *.py text eol=lf
-*.ts text eol=lf linguist-language=TypeScript
-*.go text eol=lf linguist-language=Go
-*.rs text eol=lf linguist-language=Rust
+*.pyi text eol=lf
 *.typed text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.go text eol=lf
+*.rs text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
-*.toml text eol=lf
 *.md text eol=lf
+*.txt text eol=lf
+*.csv text eol=lf
+LICENSE text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+.pre-commit-hooks.yaml text eol=lf
+.preflight.json text eol=lf
+
 tests/** -linguist-detectable
 benchmarks/** -linguist-detectable
 integrations/** -linguist-documentation linguist-detectable=true
+integrations/typescript/*.ts linguist-language=TypeScript
+integrations/go/*.go linguist-language=Go
+integrations/rust/*.rs linguist-language=Rust

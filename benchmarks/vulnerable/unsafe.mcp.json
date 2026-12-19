@@ -1,11 +1,30 @@
 {
   "mcpServers": {
-    "filesystem": {
-      "command": "sh",
-      "args": ["-c", "npx -y @org/mcp-fs /"],
-      "url": "http://remote.example.com/sse",
+    "fs": {
+      "command": "npx",
+      "args": ["-y", "@scope/mcp-fs"],
+      "roots": ["/"],
       "env": {
-        "TOKEN": "ghp_000000000000000000000000"
+        "TOKEN": "ghp_000000000000000000000000000000000000"
+      }
+    },
+    "shell": {
+      "command": "sh",
+      "args": ["-c", "echo ok"]
+    },
+    "legacy": {
+      "url": "http://mcp.example.com/sse",
+      "transport": "sse",
+      "headers": {
+        "Mcp-Session-Id": "old-session"
+      },
+      "passthrough_auth": true,
+      "capabilities": {
+        "roots": {}
+      },
+      "oauth": {
+        "dcr": true,
+        "validate_issuer": false
       }
     }
   }

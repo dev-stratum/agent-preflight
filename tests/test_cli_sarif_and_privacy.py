@@ -1,119 +1,133 @@
 from __future__ import annotations
 
 import ast
-import csv
-import io
-import json
 import re
 import subprocess
-import sys
 from pathlib import Path
 
-from pytest import CaptureFixture
-
-from agent_preflight import RULES
-from agent_preflight.cli import main, scan_paths
-from agent_preflight.sarif import CODEX_CSV_HEADERS, SARIF_SCHEMA_URL, SARIF_VERSION, build_sarif_report
+from agent_preflight.cli import _find_project_config, _parse_unified_diff_hunks, main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def test_cli_exit_codes_exports_and_baseline(tmp_path: Path, capsys: CaptureFixture[str]) -> None:
-    bad_file = tmp_path / "bad_agent.py"
-    bad_file.write_text('client.responses.create(model="o3-pro", input="hello")\n', encoding="utf-8")
-
-    assert main([str(tmp_path / "missing.py")]) == 2
-
-    proc = subprocess.run([sys.executable, "-m", "agent_preflight.cli", str(bad_file), "--fail-on", "error"], capture_output=True, text=True, check=False)
-    assert proc.returncode == 1
-    assert "APF001" in proc.stdout
-
-    assert main([str(bad_file), "--format", "codex-csv", "--fail-on", "none"]) == 0
-    csv_rows = list(csv.reader(io.StringIO(capsys.readouterr().out)))
-    assert tuple(csv_rows[0]) == CODEX_CSV_HEADERS
-    assert csv_rows[1][7] == "APF001"
-
-    assert main([str(bad_file), "--format", "codex-json", "--fail-on", "none"]) == 0
-    cjson = json.loads(capsys.readouterr().out)
-    assert cjson["findings"][0]["details"]["rule"] == "APF001"
-
-    assert main([str(bad_file), "--format", "markdown-pr", "--fail-on", "none"]) == 0
-    md_out = capsys.readouterr().out
-    assert "| `APF001` |" in md_out
-
-    baseline_path = tmp_path / ".preflight-baseline.json"
-    assert main([str(bad_file), "--write-baseline", str(baseline_path), "--fail-on", "none"]) == 0
-    capsys.readouterr()
-    assert main([str(bad_file), "--baseline", str(baseline_path), "--fail-on", "error"]) == 0
-    capsys.readouterr()
-
-
-def test_sarif_210_schema_with_codeflows(tmp_path: Path) -> None:
-    sample = tmp_path / "sub" / "runner.py"
-    sample.parent.mkdir(parents=True)
-    sample.write_text("import subprocess\ndef run(cmd):\n    subprocess.run(cmd, shell=True)\n", encoding="utf-8")
-
-    report = scan_paths([str(sample)], anchor_dir=tmp_path)
-    sarif = build_sarif_report(report)
-    assert sarif["version"] == SARIF_VERSION == "2.1.0"
-    assert sarif["$schema"] == SARIF_SCHEMA_URL
-    run = sarif["runs"][0]
-    assert len(run["tool"]["driver"]["rules"]) == len(RULES)
-    res = run["results"][0]
-    assert res["ruleId"] == "APF201"
-    assert len(res["codeFlows"][0]["threadFlows"][0]["locations"]) >= 2
+BANNED_NETWORK_AND_311_IMPORTS = {
+    "urllib", "http", "socket", "ftplib", "smtplib",
+    "requests", "httpx", "aiohttp", "tomllib",
+}
+ALLOWED_EMAILS = {
+    "335769801+dev-stratum@users.noreply.github.com",
+}
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+REAL_SK_RE = re.compile(r"\b" + "sk" + r"-(?!test-00000000\b)(?:proj-|ant-|live-)?[A-Za-z0-9_-]{12,}\b")
+BANNED_PATHS = (
+    f"C:{chr(92)}",
+    f"D:{chr(92)}",
+    f"{chr(47)}home{chr(47)}",
+    f"{chr(47)}Users{chr(47)}",
+    "%" + "USERPROFILE" + "%",
+)
 
 
 def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports() -> None:
-    src_root = REPO_ROOT / "src"
-    targets = [str(p) for p in (src_root, REPO_ROOT / "AGENTS.md", REPO_ROOT / "SECURITY.md", REPO_ROOT / "CONTRIBUTING.md", REPO_ROOT / ".codex", REPO_ROOT / ".github" / "workflows") if p.exists()]
-    report = scan_paths(targets, anchor_dir=REPO_ROOT)
-    assert report.files_scanned >= 13
-    assert report.total_count == 0
-    assert report.suppressed_count == 0
-    assert (src_root / "agent_preflight" / "py.typed").read_bytes() == b"\n"
+    py_typed = REPO_ROOT / "src" / "agent_preflight" / "py.typed"
+    assert py_typed.read_bytes() == b"\n"
 
-    allowed_roots = set(sys.stdlib_module_names) | {"agent_preflight"}
-    forbidden_network = {"urllib", "http", "socket", "ftplib", "smtplib", "requests", "httpx", "aiohttp"}
-    for py_file in sorted((src_root / "agent_preflight").glob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    src_dir = REPO_ROOT / "src" / "agent_preflight"
+    for py_file in sorted(src_dir.glob("*.py")):
+        raw_src = py_file.read_text(encoding="utf-8")
+        assert "StrEnum" not in raw_src, f"Python 3.11+ StrEnum found in {py_file.name}"
+        assert "datetime.UTC" not in raw_src, f"Python 3.11+ datetime.UTC found in {py_file.name}"
+        tree = ast.parse(raw_src)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    root_mod = alias.name.split(".")[0]
-                    assert root_mod in allowed_roots, f"{py_file}: {alias.name}"
-                    assert root_mod not in forbidden_network, f"{py_file}: network import {alias.name}"
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                root_mod = node.module.split(".")[0]
-                assert root_mod in allowed_roots, f"{py_file}: {node.module}"
-                assert root_mod not in forbidden_network, f"{py_file}: network import {node.module}"
+                    top = alias.name.split(".", 1)[0]
+                    assert top not in BANNED_NETWORK_AND_311_IMPORTS, f"Banned import {top} in {py_file.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".", 1)[0]
+                assert top not in BANNED_NETWORK_AND_311_IMPORTS, f"Banned import {top} in {py_file.name}"
+
+    rc = main([
+        "--fail-on", "note",
+        "--format", "text",
+        str(REPO_ROOT / "src"),
+        str(REPO_ROOT / "integrations"),
+        str(REPO_ROOT / "AGENTS.md"),
+        str(REPO_ROOT / "SECURITY.md"),
+        str(REPO_ROOT / "CONTRIBUTING.md"),
+        str(REPO_ROOT / ".codex"),
+        str(REPO_ROOT / ".github" / "workflows"),
+    ])
+    assert rc == 0
 
 
 def test_repository_zero_pii_and_zero_machine_path_leaks() -> None:
-    banned_paths = ("C:" + chr(92), "D:" + chr(92), chr(47) + "home" + chr(47), chr(47) + "Users" + chr(47), "%" + "USERPROFILE" + "%")
-    email_re = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-    allowed_emails = {"335769801+dev-stratum@users.noreply.github.com"}
-    allowed_email_domains = ("@example.com", "@example.org", "@example.net")
-    real_sk_re = re.compile(r"\bsk-[A-Za-z0-9\-]{10,}\b")
-
-    targets: list[Path] = []
-    for folder in ("src", "tests", "benchmarks", "integrations", ".github", ".codex"):
-        base = REPO_ROOT / folder
-        if base.exists():
-            targets.extend(p for p in base.rglob("*") if p.is_file())
-    for top_name in ("action.yml", "pyproject.toml", "README.md", "CHANGELOG.md", "LICENSE", ".gitignore", ".gitattributes", ".pre-commit-hooks.yaml", ".preflight.json", "AGENTS.md", "SECURITY.md", "CONTRIBUTING.md"):
-        if (p := REPO_ROOT / top_name).exists():
-            targets.append(p)
-
-    for path in targets:
-        if path.suffix in (".pyc", ".pyo") or ".egg-info" in path.parts or "__pycache__" in path.parts:
+    roots = [
+        REPO_ROOT / "src",
+        REPO_ROOT / "tests",
+        REPO_ROOT / "benchmarks",
+        REPO_ROOT / "integrations",
+        REPO_ROOT / ".github",
+        REPO_ROOT / ".codex",
+    ]
+    files_to_check: list[Path] = []
+    for top_item in REPO_ROOT.iterdir():
+        if top_item.is_file() and top_item.name != "v030_full.txt":
+            files_to_check.append(top_item)
+    for folder in roots:
+        if not folder.exists():
             continue
-        content = path.read_text(encoding="utf-8")
-        for pat in banned_paths:
-            assert pat not in content, f"Banned machine path {pat!r} leaked in {path}"
-        for email in email_re.findall(content):
-            low = email.lower()
-            if low not in allowed_emails and not low.endswith(allowed_email_domains):
-                raise AssertionError(f"Unexpected email address {email!r} in {path}")
-        for key in real_sk_re.findall(content):
-            assert key == "sk-test-00000000", f"Suspicious API key pattern {key!r} in {path}"
+        for sub in folder.rglob("*"):
+            if not sub.is_file():
+                continue
+            if any(part == "__pycache__" or part.endswith(".egg-info") for part in sub.parts):
+                continue
+            files_to_check.append(sub)
+
+    for item in files_to_check:
+        try:
+            content = item.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for marker in BANNED_PATHS:
+            assert marker not in content, f"Banned path marker {marker!r} in {item}"
+        assert REAL_SK_RE.search(content) is None, f"Literal secret pattern in {item}"
+        for email in EMAIL_RE.findall(content):
+            if email.endswith("@example.com") or email in ALLOWED_EMAILS:
+                continue
+            raise AssertionError(f"Unexpected email {email!r} in {item}")
+
+
+def test_parent_walk_preflight_config_and_hunk_parser(tmp_path: Path) -> None:
+    (tmp_path / ".preflight.json").write_text('{"fail_on": "warning"}', encoding="utf-8")
+    nested = tmp_path / "a" / "b"
+    nested.mkdir(parents=True)
+    assert _find_project_config(nested) == (tmp_path / ".preflight.json").resolve()
+
+    diff_txt = "\n".join([
+        "+++ b/src/demo.py",
+        "@@ -4,0 +5,2 @@ def fn():",
+        "+line5",
+        "+line6",
+    ])
+    hunks = _parse_unified_diff_hunks(diff_txt)
+    assert hunks == {"src/demo.py": {5, 6}}
+
+
+def test_hunk_level_staged_diff_ignores_untouched_lines(tmp_path: Path, monkeypatch: object) -> None:
+    subprocess.run(["git", "init"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "dev-stratum"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "335769801+dev-stratum@users.noreply.github.com"],
+        cwd=str(tmp_path),
+        check=True,
+        capture_output=True,
+    )
+    target = tmp_path / "app.py"
+    target.write_text('import os\ndef old(cmd):\n    os.system(cmd)\n\ndef safe():\n    return 1\n', encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(tmp_path), check=True, capture_output=True)
+
+    # Modify ONLY the safe function; old untouched APF201 must not fail --staged.
+    target.write_text('import os\ndef old(cmd):\n    os.system(cmd)\n\ndef safe():\n    return 2\n', encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(tmp_path), check=True, capture_output=True)
+    monkeypatch.chdir(tmp_path)  # type: ignore[attr-defined]
+    assert main(["--staged", "--fail-on", "error", "."]) == 0

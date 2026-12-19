@@ -1,87 +1,127 @@
+"""Standalone offline benchmark harness verifying polyglot precision and recall."""
+
 from __future__ import annotations
 
-import argparse
 import sys
-from dataclasses import dataclass
+import time
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC_DIR = ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 
-from agent_preflight.cli import scan_paths  # noqa: E402
+from agent_preflight.import_graph import ProjectSymbolGraph  # noqa: E402
+from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source  # noqa: E402
+from agent_preflight.polyglot_scanner import scan_clike_source  # noqa: E402
+from agent_preflight.py_scanner import scan_python_source  # noqa: E402
 
+REF_DATE = date(2026, 12, 19)
 
 EXPECTED_VULNERABLE_RULES: dict[str, set[str]] = {
-    "agent_unsafe.py": {"APF001", "APF002", "APF003", "APF004", "APF006", "APF201", "APF203"},
-    "agent_unsafe.ts": {"APF001", "APF002", "APF003", "APF004", "APF101", "APF102", "APF201", "APF203", "APF204"},
-    "mcp_server_unsafe.go": {"APF101", "APF102", "APF201", "APF203", "APF204"},
-    "tool_runner_unsafe.rs": {"APF001", "APF101", "APF102", "APF103", "APF104", "APF201", "APF203", "APF204"},
-    "unsafe.mcp.json": {"APF301", "APF302", "APF303"},
+    "openai_legacy_and_taint.py": {
+        "APF001", "APF002", "APF003", "APF004", "APF005", "APF006", "APF007", "APF008",
+        "APF101", "APF102", "APF103", "APF104",
+        "APF201", "APF202", "APF203", "APF204",
+        "APF301", "APF302", "APF303",
+    },
+    "anthropic_api_breaks.py": {"APF001", "APF003", "APF004", "APF009"},
+    "mcp_oauth_client.py": {"APF306"},
+    "cross_file_sink.py": set(),
+    "cross_file_source.py": {"APF201"},
+    "agent_client.ts": {"APF001", "APF002", "APF003", "APF006", "APF009", "APF101", "APF102", "APF201", "APF204"},
+    "mcp_gateway.go": {"APF101", "APF102", "APF201", "APF204"},
+    "tool_runner.rs": {"APF104", "APF201"},
+    "unsafe.mcp.json": {"APF301", "APF302", "APF303", "APF306"},
     "poisoned_SKILL.md": {"APF305"},
     "unsafe_workflow.yml": {"APF304"},
 }
 
 
-@dataclass(frozen=True, slots=True)
-class BenchmarkMetrics:
-    true_positives: int
-    false_positives: int
-    false_negatives: int
-    expected_total: int
+def _scan_dir(folder: Path) -> tuple[dict[str, set[str]], dict[str, list[object]]]:
+    files = sorted(item for item in folder.iterdir() if item.is_file())
+    graph = ProjectSymbolGraph.build(files, root_dir=folder)
+    rule_map: dict[str, set[str]] = {}
+    finding_map: dict[str, list[object]] = {}
+    for target in files:
+        raw_src = target.read_text(encoding="utf-8")
+        str_vars, num_vars, callee_sums = graph.resolve_for_file(target)
+        ext = target.suffix.lower()
+        if ext == ".py":
+            found, _ = scan_python_source(
+                raw_src,
+                target.as_posix(),
+                initial_str_vars=str_vars,
+                initial_num_vars=num_vars,
+                callee_summaries=callee_sums,
+                reference_date=REF_DATE,
+            )
+        elif ext in (".ts", ".tsx", ".js", ".mjs", ".cjs"):
+            found, _ = scan_clike_source(raw_src, target.as_posix(), lang="js", initial_str_vars=str_vars, initial_num_vars=num_vars, reference_date=REF_DATE)
+        elif ext == ".go":
+            found, _ = scan_clike_source(raw_src, target.as_posix(), lang="go", initial_str_vars=str_vars, initial_num_vars=num_vars, reference_date=REF_DATE)
+        elif ext == ".rs":
+            found, _ = scan_clike_source(raw_src, target.as_posix(), lang="rs", initial_str_vars=str_vars, initial_num_vars=num_vars, reference_date=REF_DATE)
+        elif is_manifest_target(target):
+            found = scan_manifest_source(raw_src, target.as_posix())
+        else:
+            found = []
+        rule_map[target.name] = {item.rule_id for item in found}
+        finding_map[target.name] = list(found)
+    return (rule_map, finding_map)
 
-    @property
-    def precision(self) -> float:
-        denom = self.true_positives + self.false_positives
-        return self.true_positives / denom if denom else 1.0
 
-    @property
-    def recall(self) -> float:
-        return self.true_positives / self.expected_total if self.expected_total else 1.0
-
-
-def evaluate_corpus(benchmarks_dir: Path | None = None) -> BenchmarkMetrics:
-    base = benchmarks_dir or Path(__file__).resolve().parent
-    vuln_dir = base / "vulnerable"
-    clean_dir = base / "clean"
-
-    vuln_report = scan_paths([str(vuln_dir)], anchor_dir=base, excludes=())
-    clean_report = scan_paths([str(clean_dir)], anchor_dir=base, excludes=())
-
-    by_file: dict[str, set[str]] = {}
-    for finding in vuln_report.findings:
-        fname = Path(finding.file_path).name
-        by_file.setdefault(fname, set()).add(finding.rule_id)
+def evaluate(strict: bool = False) -> tuple[int, int, int, float, float, float]:
+    """Run benchmark corpus and return (tp, fp, fn, precision, recall, elapsed_ms)."""
+    start_ns = time.perf_counter_ns()
+    vuln_dir = Path(__file__).resolve().parent / "vulnerable"
+    clean_dir = Path(__file__).resolve().parent / "clean"
+    vuln_rules, vuln_findings = _scan_dir(vuln_dir)
+    clean_rules, _clean_findings = _scan_dir(clean_dir)
+    elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
 
     tp = 0
     fn = 0
-    expected_total = 0
-    for fname, expected_rules in EXPECTED_VULNERABLE_RULES.items():
-        observed = by_file.get(fname, set())
-        expected_total += len(expected_rules)
-        tp += len(expected_rules & observed)
-        fn += len(expected_rules - observed)
+    fp = 0
+    details: list[str] = []
 
-    fp = clean_report.total_count
-    return BenchmarkMetrics(tp, fp, fn, expected_total)
+    for fname, expected in EXPECTED_VULNERABLE_RULES.items():
+        actual = vuln_rules.get(fname, set())
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        tp += len(expected & actual)
+        fn += len(missing)
+        fp += len(extra)
+        if missing:
+            details.append(f"MISS {fname}: {missing}")
+        if extra:
+            details.append(f"EXTRA {fname}: {extra}")
 
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Evaluate agent-preflight precision and recall on the polyglot benchmark corpus.")
-    parser.add_argument("--strict", action="store_true", help="Exit non-zero if precision < 1.0 or recall < 1.0.")
-    args = parser.parse_args(argv)
-
-    metrics = evaluate_corpus()
-    print(
-        f"Benchmark Results: TP={metrics.true_positives}/{metrics.expected_total}, "
-        f"FP={metrics.false_positives}, FN={metrics.false_negatives}, "
-        f"Precision={metrics.precision:.1%}, Recall={metrics.recall:.1%}"
+    # Verify cross-file taint flow references cross_file_sink.py
+    cf_items = vuln_findings.get("cross_file_source.py", [])
+    has_cross_hop = any(
+        any("cross_file_sink.py" in hop.file_path for hop in getattr(item, "taint_hops", ()))
+        for item in cf_items
     )
-    if args.strict and (metrics.false_positives > 0 or metrics.false_negatives > 0):
-        return 1
-    return 0
+    if not has_cross_hop:
+        details.append("MISS cross-file taint hop referencing cross_file_sink.py")
+        fn += 1
+
+    for fname, actual in clean_rules.items():
+        if actual:
+            fp += len(actual)
+            details.append(f"CLEAN_FP {fname}: {sorted(actual)}")
+
+    precision = (tp / (tp + fp) * 100.0) if (tp + fp) else 100.0
+    recall = (tp / (tp + fn) * 100.0) if (tp + fn) else 100.0
+    print(f"Benchmark: TP={tp} FP={fp} FN={fn} Precision={precision:.1f}% Recall={recall:.1f}% Elapsed={elapsed_ms:.1f}ms")
+    for line_msg in details:
+        print(f"  {line_msg}")
+    if strict and (fp > 0 or fn > 0 or not has_cross_hop):
+        raise SystemExit(1)
+    return (tp, fp, fn, precision, recall, elapsed_ms)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    evaluate(strict="--strict" in sys.argv)

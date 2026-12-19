@@ -1,67 +1,83 @@
-//! Reference Rust MCP tool sandbox and bounded AI HTTP configuration.
-//! Audited with zero findings by agent-preflight.
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-#[derive(Debug, Clone)]
-pub struct AgentClientConfig {
-    pub model: &'static str,
-    pub reasoning_effort: &'static str,
-    pub max_output_tokens: u32,
-    pub max_input_tokens: u32,
-    pub request_timeout: Duration,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxError {
+    EmptyArgument,
+    ToolNotAllowed(String),
+    PathEscapesRoot,
+    ShellMetacharRejected,
+    UnboundedBudget,
 }
 
-impl Default for AgentClientConfig {
-    fn default() -> Self {
-        Self {
-            model: "gpt-6.2-astra",
-            reasoning_effort: "low",
-            max_output_tokens: 2048,
-            max_input_tokens: 128_000,
-            request_timeout: Duration::from_secs(15),
+impl fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyArgument => write!(f, "argument must not be empty"),
+            Self::ToolNotAllowed(name) => write!(f, "tool not allowlisted: {name}"),
+            Self::PathEscapesRoot => write!(f, "target escapes configured workspace root"),
+            Self::ShellMetacharRejected => write!(f, "shell metacharacters are not allowed"),
+            Self::UnboundedBudget => write!(f, "iteration budget must stay within 1..=32"),
         }
     }
 }
 
-pub fn resolve_confined_path(workspace_root: &Path, relative_entry: &str) -> Result<PathBuf, String> {
-    if relative_entry.contains("..") {
-        return Err("parent directory traversal is blocked".to_string());
-    }
-    let canonical_root = workspace_root
-        .canonicalize()
-        .map_err(|err| format!("failed to canonicalize root: {err}"))?;
-    let candidate = canonical_root.join(relative_entry);
-    let canonical_target = candidate
-        .canonicalize()
-        .map_err(|err| format!("failed to canonicalize target: {err}"))?;
-    if !canonical_target.starts_with(&canonical_root) {
-        return Err("resolved path escaped workspace boundary".to_string());
-    }
-    Ok(canonical_target)
+pub struct ToolSandbox {
+    workspace_root: PathBuf,
+    allowed_tools: BTreeSet<String>,
+    max_turns: u32,
 }
 
-pub fn read_confined_document(workspace_root: &Path, relative_entry: &str) -> Result<String, String> {
-    let target = resolve_confined_path(workspace_root, relative_entry)?;
-    fs::read_to_string(target).map_err(|err| format!("failed reading file: {err}"))
-}
-
-pub fn validate_tool_argument(arg_name: &str, raw_value: &str) -> Result<(), String> {
-    let forbidden = [';', '&', '|', '`', '$', '>', '<'];
-    if raw_value.chars().any(|ch| forbidden.contains(&ch)) {
-        return Err(format!("blocked shell metacharacter in {arg_name}"));
+impl ToolSandbox {
+    pub fn new(root: PathBuf, tools: &[&str], max_turns: u32) -> Result<Self, SandboxError> {
+        if max_turns == 0 || max_turns > 32 {
+            return Err(SandboxError::UnboundedBudget);
+        }
+        let allowed_tools = tools.iter().map(|item| (*item).to_string()).collect();
+        Ok(Self {
+            workspace_root: root,
+            allowed_tools,
+            max_turns,
+        })
     }
-    if raw_value.contains(".ssh") || raw_value.contains("id_rsa") {
-        return Err(format!("blocked sensitive path reference in {arg_name}"));
-    }
-    Ok(())
-}
 
-pub fn validate_endpoint_host(host: &str) -> Result<&'static str, String> {
-    match host {
-        "api.example.com" => Ok("https://api.example.com/v1/responses"),
-        _ => Err(format!("unapproved endpoint host: {host}")),
+    pub fn max_turns(&self) -> u32 {
+        self.max_turns
+    }
+
+    pub fn authorize_tool(&self, tool_name: &str) -> Result<(), SandboxError> {
+        if !self.allowed_tools.contains(tool_name) {
+            return Err(SandboxError::ToolNotAllowed(tool_name.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn resolve_contained_path(&self, rel_entry: &Path) -> Result<PathBuf, SandboxError> {
+        if rel_entry.is_absolute() {
+            return Err(SandboxError::PathEscapesRoot);
+        }
+        let mut clean = PathBuf::new();
+        for part in rel_entry.components() {
+            match part {
+                Component::Normal(seg) => clean.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(SandboxError::PathEscapesRoot);
+                }
+            }
+        }
+        Ok(self.workspace_root.join(clean))
+    }
+
+    pub fn validate_plain_arg(&self, candidate: &str) -> Result<String, SandboxError> {
+        if candidate.is_empty() {
+            return Err(SandboxError::EmptyArgument);
+        }
+        const BLOCKED: &[char] = &[';', '|', '&', '`', '$', '\n', '\r'];
+        if candidate.chars().any(|ch| BLOCKED.contains(&ch)) {
+            return Err(SandboxError::ShellMetacharRejected);
+        }
+        Ok(candidate.to_string())
     }
 }

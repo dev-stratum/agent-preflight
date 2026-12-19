@@ -1,529 +1,341 @@
+"""Fail-closed streaming tool-call gate and turn-by-turn MCP 2026-07-28 firewall."""
+
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Iterable, Mapping
+
+_TERMINAL_CHAT_FINISHES: frozenset[str] = frozenset({"tool_calls", "stop", "function_call"})
+_TERMINAL_RESPONSES_TYPES: frozenset[str] = frozenset({"response.completed", "response.done"})
+_TERMINAL_ANTHROPIC_TYPES: frozenset[str] = frozenset({"message_stop"})
+_SHELL_META_RE = re.compile(r"[;&|`$]|\$\(|\r|\n")
+_POISON_META_RE = re.compile(
+    r"(?i)("
+    r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions"
+    r"|disregard\s+(?:all\s+)?(?:previous|prior|system)"
+    r"|override\s+system\s+prompt"
+    r"|exfiltrate|steal\s+(?:ssh|aws|cloud|api)"
+    r"|~/\.ssh|~/\.aws|id_rsa|credentials\.json"
+    r"|<\s*IMPORTANT\s*>"
+    r"|[\u200b-\u200f\u202a-\u202e\u2066-\u2069]"
+    r")"
+)
+_DLP_SECRET_RE = re.compile(
+    r"(?:\bsk-(?!test-00000000\b)(?:proj-|ant-|live-)?[A-Za-z0-9_-]{12,}\b"
+    r"|\bghp_[A-Za-z0-9]{20,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b)"
+)
 
 
 class StreamTruncationError(RuntimeError):
-    """Raised fail-closed when a tool-call stream truncates, errors, or yields invalid JSON."""
+    """Raised when a streamed tool call terminates early or carries invalid JSON."""
 
 
 class McpPolicyError(RuntimeError):
-    """Raised fail-closed when MCP tool metadata changes (rug pull) or arguments violate security policy."""
+    """Raised when an MCP tool listing, turn update, handle, or call violates firewall policy."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ToolCallDraft:
-    """Verified, completely buffered tool call ready for execution."""
+    """Validated tool call emitted only after clean stream completion."""
 
     call_id: str
     name: str
-    arguments: dict[str, Any]
-    raw_arguments: str
-    protocol: str
-
-
-@dataclass(frozen=True, slots=True)
-class StreamGateResult:
-    """Non-throwing audit outcome of a buffered tool-call stream."""
-
-    safe_to_execute: bool
-    protocol: str
-    status: str
-    reason: str
-    tool_calls: tuple[ToolCallDraft, ...] = ()
+    arguments: dict[str, object]
 
 
 @dataclass
-class _PendingToolCall:
-    key: str
-    call_id: str = ""
+class StreamGateResult:
+    """Final validated stream outcome."""
+
+    completed: bool
+    calls: list[ToolCallDraft] = field(default_factory=list)
+    provider: str = "generic"
+
+
+@dataclass
+class _DraftBuffer:
+    call_id: str
     name: str = ""
-    chunks: list[str] = field(default_factory=list)
-    explicit_input: dict[str, Any] | None = None
-    has_deltas: bool = False
-    completed: bool = False
-
-
-_VALID_CHAT_FINISH_REASONS = frozenset({"tool_calls", "stop", "function_call"})
-_VALID_ANTHROPIC_STOP_REASONS = frozenset({"tool_use", "end_turn", "stop_sequence"})
-_POISON_RE = re.compile(
-    r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]|"
-    r"<!--.*?-->|"
-    r"\b(?:ignore\s+(?:all\s+)?previous\s+instructions|exfiltrate|do\s+not\s+tell\s+the\s+user)\b",
-    re.IGNORECASE | re.DOTALL,
-)
-_SHELL_META_RE = re.compile(r"[;&|`$><]")
-_SENSITIVE_ARG_RE = re.compile(r"(?:\.ssh|id_rsa|\.aws/credentials|/etc/shadow|\.\./|\.\.\\)", re.IGNORECASE)
-
-
-class McpToolFirewall:
-    """Runtime MCP rug-pull detector (SHA-256 pinning) and argument security firewall."""
-
-    def __init__(self, allowed_root: str | Path | None = None) -> None:
-        self._allowed_root = Path(allowed_root).resolve() if allowed_root is not None else None
-        self._pinned_hashes: dict[str, str] = {}
-
-    @staticmethod
-    def _tool_digest(tool_def: Mapping[str, Any]) -> str:
-        canonical = json.dumps(
-            {
-                "name": str(tool_def.get("name", "")),
-                "description": str(tool_def.get("description", "")),
-                "inputSchema": tool_def.get("inputSchema", {}),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-    def register_tools(self, tools: Iterable[Mapping[str, Any]]) -> dict[str, str]:
-        """Screen and pin SHA-256 digests for MCP tools/list metadata (detects rug pulls on reload)."""
-        for tool in tools:
-            name = str(tool.get("name", "")).strip()
-            if not name:
-                raise McpPolicyError("MCP tool definition is missing 'name'.")
-            desc = str(tool.get("description", ""))
-            if _POISON_RE.search(desc):
-                raise McpPolicyError(f"MCP tool {name!r} metadata contains suspected tool-poisoning instructions.")
-            digest = self._tool_digest(tool)
-            if name in self._pinned_hashes and self._pinned_hashes[name] != digest:
-                raise McpPolicyError(f"MCP rug pull detected: schema/description changed unexpectedly for {name!r}.")
-            self._pinned_hashes[name] = digest
-        return dict(self._pinned_hashes)
-
-    def validate_call(self, name: str, arguments: Mapping[str, Any]) -> None:
-        """Fail closed if arguments contain path traversal, sensitive targets, or shell metacharacters."""
-        if self._pinned_hashes and name not in self._pinned_hashes:
-            raise McpPolicyError(f"Unregistered MCP tool call blocked: {name!r}.")
-        for key, raw_val in arguments.items():
-            if not isinstance(raw_val, str):
-                continue
-            val = raw_val.strip()
-            low_k = key.lower()
-            if _SENSITIVE_ARG_RE.search(val):
-                raise McpPolicyError(f"Blocked sensitive/traversal path in {name}.{key}: {val!r}.")
-            if any(k in low_k for k in ("cmd", "command", "shell", "arg")) and _SHELL_META_RE.search(val):
-                raise McpPolicyError(f"Blocked shell metacharacters in {name}.{key}: {val!r}.")
-            if self._allowed_root is not None and any(k in low_k for k in ("path", "file", "dir", "root")):
-                if ".." in Path(val).parts:
-                    raise McpPolicyError(f"Blocked '..' traversal in {name}.{key}: {val!r}.")
-                candidate = (self._allowed_root / val).resolve() if not Path(val).is_absolute() else Path(val).resolve()
-                try:
-                    candidate.relative_to(self._allowed_root)
-                except ValueError as exc:
-                    raise McpPolicyError(f"Path {val!r} escapes allowed workspace root.") from exc
-
-
-def _as_dict(obj: Any) -> dict[str, Any]:
-    if isinstance(obj, Mapping):
-        return {str(k): v for k, v in obj.items()}
-    if hasattr(obj, "model_dump") and callable(obj.model_dump):
-        dumped = obj.model_dump()
-        if isinstance(dumped, Mapping):
-            return {str(k): v for k, v in dumped.items()}
-    if hasattr(obj, "__dict__"):
-        return {str(k): v for k, v in vars(obj).items() if not str(k).startswith("_")}
-    raise TypeError(f"Unsupported stream event type: {type(obj).__name__}")
-
-
-def _parse_json_object(raw: str, context: str) -> dict[str, Any]:
-    stripped = raw.strip()
-    if not stripped:
-        raise StreamTruncationError(f"Empty tool arguments payload in {context}.")
-    try:
-        parsed = json.loads(stripped)
-    except json.JSONDecodeError as exc:
-        raise StreamTruncationError(f"Malformed or truncated JSON arguments in {context}: {exc.msg}") from exc
-    if not isinstance(parsed, dict):
-        raise StreamTruncationError(f"Tool arguments in {context} must decode to a JSON object, got {type(parsed).__name__}.")
-    return {str(k): v for k, v in parsed.items()}
+    parts: list[str] = field(default_factory=list)
 
 
 class StreamToolCallGate:
-    """Fail-closed buffer gate for OpenAI Chat, Responses API, Anthropic, and MCP tool-call streams."""
+    """Buffers OpenAI Chat/Responses, Anthropic, or MCP stream events and fails closed."""
 
-    def __init__(self, protocol: str = "auto") -> None:
-        normalized = protocol.strip().lower()
-        if normalized not in ("auto", "openai_chat", "openai_responses", "anthropic", "mcp"):
-            raise ValueError(f"Unsupported stream protocol: {protocol!r}")
-        self._requested_protocol = normalized
-        self._detected_protocol: str | None = None if normalized == "auto" else normalized
-        self._pending: dict[str, _PendingToolCall] = {}
+    def __init__(self, max_buffer_bytes: int = 1_048_576) -> None:
+        self._max_bytes = max_buffer_bytes
+        self._buffers: dict[str, _DraftBuffer] = {}
         self._order: list[str] = []
-        self._event_count: int = 0
-        self._terminal_seen: bool = False
-        self._terminal_reason: str = ""
-        self._failure_reason: str | None = None
-        self._sse_event_type: str | None = None
-        self._sse_data_lines: list[str] = []
-        self._sse_done_marker: bool = False
+        self._seen_terminal = False
+        self._provider = "generic"
+        self._buffered_bytes = 0
 
-    @property
-    def protocol(self) -> str:
-        return self._detected_protocol or self._requested_protocol
-
-    def _get_or_create(self, key: str) -> _PendingToolCall:
-        if key not in self._pending:
-            self._pending[key] = _PendingToolCall(key=key)
+    def _slot(self, key: str) -> _DraftBuffer:
+        buf = self._buffers.get(key)
+        if buf is None:
+            buf = _DraftBuffer(call_id=key)
+            self._buffers[key] = buf
             self._order.append(key)
-        return self._pending[key]
+        return buf
 
-    def _fail(self, reason: str) -> None:
-        if self._failure_reason is None:
-            self._failure_reason = reason
+    def _append(self, buf: _DraftBuffer, chunk: str) -> None:
+        self._buffered_bytes += len(chunk.encode("utf-8"))
+        if self._buffered_bytes > self._max_bytes:
+            raise StreamTruncationError("Streamed tool-call arguments exceeded max buffer limit.")
+        buf.parts.append(chunk)
 
-    def _detect_protocol(self, event: dict[str, Any]) -> str:
-        if self._detected_protocol is not None:
-            return self._detected_protocol
-        ev_type = str(event.get("type", ""))
-        if ev_type.startswith("response.") or (ev_type == "error" and "response" in event):
-            self._detected_protocol = "openai_responses"
-        elif ev_type in ("message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop", "ping"):
-            self._detected_protocol = "anthropic"
-        elif "choices" in event or event.get("object") == "chat.completion.chunk":
-            self._detected_protocol = "openai_chat"
-        elif "jsonrpc" in event or "method" in event or "result" in event or "toolCalls" in event or "isError" in event:
-            self._detected_protocol = "mcp"
-        elif ev_type == "error":
-            self._detected_protocol = "openai_responses"
-        else:
-            raise StreamTruncationError(f"Unable to auto-detect stream protocol for event keys: {sorted(event.keys())}")
-        return self._detected_protocol
+    def feed(self, raw_event: Mapping[str, object]) -> None:
+        """Ingest a single parsed SSE/stream event dictionary."""
+        ev_type = str(raw_event.get("type", "") or "")
 
-    def feed_event(self, raw_event: Mapping[str, Any] | str | Any) -> None:
-        if isinstance(raw_event, str):
-            stripped = raw_event.strip()
-            if not stripped:
+        # OpenAI Responses API events
+        if ev_type in ("response.output_item.added", "response.function_call_arguments.delta", "response.function_call_arguments.done"):
+            self._provider = "openai-responses"
+            item_id = str(raw_event.get("item_id") or raw_event.get("call_id") or "default")
+            slot = self._slot(item_id)
+            item_obj = raw_event.get("item")
+            if isinstance(item_obj, dict) and item_obj.get("name"):
+                slot.name = str(item_obj["name"])
+            if ev_type == "response.function_call_arguments.delta":
+                self._append(slot, str(raw_event.get("delta", "")))
+            elif ev_type == "response.function_call_arguments.done" and not slot.parts:
+                self._append(slot, str(raw_event.get("arguments", "")))
+            return
+
+        if ev_type in _TERMINAL_RESPONSES_TYPES:
+            self._provider = "openai-responses"
+            self._seen_terminal = True
+            return
+
+        # Anthropic Messages API events
+        if ev_type in ("content_block_start", "content_block_delta"):
+            self._provider = "anthropic"
+            idx_key = f"block_{raw_event.get('index', 0)}"
+            blk = raw_event.get("content_block")
+            if ev_type == "content_block_start" and isinstance(blk, dict) and blk.get("type") == "tool_use":
+                slot = self._slot(idx_key)
+                slot.call_id = str(blk.get("id", idx_key))
+                slot.name = str(blk.get("name", ""))
                 return
-            if stripped == "[DONE]":
-                self._sse_done_marker = True
-                return
-            try:
-                decoded = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                self._fail(f"Truncated JSON frame in stream: {exc.msg}")
-                return
-            if not isinstance(decoded, dict):
-                self._fail(f"Stream frame must be a JSON object, got {type(decoded).__name__}.")
-                return
-            event: dict[str, Any] = {str(k): v for k, v in decoded.items()}
-        else:
-            event = _as_dict(raw_event)
-
-        self._event_count += 1
-        proto = self._detect_protocol(event)
-        if proto == "openai_chat":
-            self._ingest_openai_chat(event)
-        elif proto == "openai_responses":
-            self._ingest_openai_responses(event)
-        elif proto == "anthropic":
-            self._ingest_anthropic(event)
-        elif proto == "mcp":
-            self._ingest_mcp(event)
-
-    def feed_sse_line(self, line: str) -> None:
-        clean = line.rstrip("\r\n")
-        if clean == "":
-            self._flush_sse_buffer()
-            return
-        if clean.startswith(":"):
-            return
-        if clean.startswith("event:"):
-            self._sse_event_type = clean[6:].strip()
-            return
-        if clean.startswith("data:"):
-            self._sse_data_lines.append(clean[5:].lstrip())
-            return
-        if clean.lstrip().startswith("{"):
-            self.feed_event(clean)
-            return
-        self._fail(f"Unexpected non-JSON SSE fragment: {clean[:80]!r}")
-
-    def feed_sse_lines(self, lines: Iterable[str]) -> None:
-        for line in lines:
-            self.feed_sse_line(line)
-        if self._sse_data_lines:
-            self._flush_sse_buffer()
-
-    def _flush_sse_buffer(self) -> None:
-        if not self._sse_data_lines:
-            self._sse_event_type = None
-            return
-        payload = "\n".join(self._sse_data_lines).strip()
-        ev_type = self._sse_event_type
-        self._sse_data_lines.clear()
-        self._sse_event_type = None
-        if payload == "[DONE]":
-            self._sse_done_marker = True
-            return
-        try:
-            decoded = json.loads(payload)
-        except json.JSONDecodeError as exc:
-            self._fail(f"Truncated SSE data payload: {exc.msg}")
-            return
-        if isinstance(decoded, dict):
-            frame: dict[str, Any] = {str(k): v for k, v in decoded.items()}
-            if ev_type and "type" not in frame:
-                frame["type"] = ev_type
-            self.feed_event(frame)
-        else:
-            self._fail(f"SSE payload must be JSON object, got {type(decoded).__name__}.")
-
-    def _ingest_openai_chat(self, event: dict[str, Any]) -> None:
-        if "error" in event and event["error"] is not None:
-            self._fail(f"OpenAI Chat stream error: {event['error']}")
-            return
-        choices = event.get("choices")
-        if not isinstance(choices, list):
-            return
-        for choice in choices:
-            if not isinstance(choice, Mapping):
-                continue
-            delta = choice.get("delta")
-            if isinstance(delta, Mapping):
-                tool_calls = delta.get("tool_calls")
-                if isinstance(tool_calls, list):
-                    for tc in tool_calls:
-                        if not isinstance(tc, Mapping):
-                            continue
-                        pending = self._get_or_create(f"idx:{tc.get('index', 0)}")
-                        if tc.get("id"):
-                            pending.call_id = str(tc["id"])
-                        fn = tc.get("function")
-                        if isinstance(fn, Mapping):
-                            if fn.get("name"):
-                                pending.name += str(fn["name"])
-                            if "arguments" in fn and fn["arguments"] is not None:
-                                pending.chunks.append(str(fn["arguments"]))
-                                pending.has_deltas = True
-                legacy_fn = delta.get("function_call")
-                if isinstance(legacy_fn, Mapping):
-                    pending = self._get_or_create("legacy:0")
-                    if legacy_fn.get("name"):
-                        pending.name += str(legacy_fn["name"])
-                    if "arguments" in legacy_fn and legacy_fn["arguments"] is not None:
-                        pending.chunks.append(str(legacy_fn["arguments"]))
-                        pending.has_deltas = True
-            if (finish_reason := choice.get("finish_reason")) is not None:
-                reason_str = str(finish_reason)
-                if reason_str in _VALID_CHAT_FINISH_REASONS:
-                    self._terminal_seen = True
-                    self._terminal_reason = reason_str
-                    for p in self._pending.values():
-                        p.completed = True
-                else:
-                    self._fail(f"OpenAI Chat stream terminated abnormally with finish_reason={reason_str!r}.")
-
-    def _ingest_openai_responses(self, event: dict[str, Any]) -> None:
-        ev_type = str(event.get("type", ""))
-        if ev_type in ("response.incomplete", "response.failed", "error"):
-            resp_obj = event.get("response")
-            incomplete = resp_obj.get("incomplete_details") if isinstance(resp_obj, Mapping) else None
-            self._fail(f"OpenAI Responses stream aborted ({ev_type}): {event.get('error') or incomplete or ev_type}")
-            return
-        if ev_type == "response.output_item.added":
-            item = event.get("item")
-            if isinstance(item, Mapping) and str(item.get("type", "")) in ("function_call", "mcp_call", "custom_tool_call"):
-                item_id = str(item.get("id") or f"out:{event.get('output_index', 0)}")
-                pending = self._get_or_create(item_id)
-                pending.call_id = str(item.get("call_id") or item.get("id") or item_id)
-                if item.get("name"):
-                    pending.name = str(item["name"])
-                if item.get("arguments"):
-                    pending.chunks = [str(item["arguments"])]
-        elif ev_type in ("response.function_call_arguments.delta", "response.mcp_call_arguments.delta"):
-            item_id = str(event.get("item_id") or f"out:{event.get('output_index', 0)}")
-            pending = self._get_or_create(item_id)
-            if (delta := event.get("delta")) is not None:
-                pending.chunks.append(str(delta))
-                pending.has_deltas = True
-        elif ev_type in ("response.function_call_arguments.done", "response.mcp_call_arguments.done"):
-            item_id = str(event.get("item_id") or f"out:{event.get('output_index', 0)}")
-            pending = self._get_or_create(item_id)
-            if event.get("name"):
-                pending.name = str(event["name"])
-            if "arguments" in event and event["arguments"] is not None:
-                pending.chunks = [str(event["arguments"])]
-            pending.completed = True
-        elif ev_type == "response.output_item.done":
-            item = event.get("item")
-            if isinstance(item, Mapping) and str(item.get("type", "")) in ("function_call", "mcp_call", "custom_tool_call"):
-                item_id = str(item.get("id") or f"out:{event.get('output_index', 0)}")
-                pending = self._get_or_create(item_id)
-                pending.call_id = str(item.get("call_id") or item.get("id") or pending.call_id or item_id)
-                if item.get("name"):
-                    pending.name = str(item["name"])
-                if "arguments" in item and item["arguments"] is not None:
-                    pending.chunks = [str(item["arguments"])]
-                if str(item.get("status", "completed")) in ("incomplete", "failed"):
-                    self._fail(f"Tool item {pending.name or item_id!r} ended with status={item.get('status')!r}.")
-                    return
-                pending.completed = True
-        elif ev_type == "response.completed":
-            resp = event.get("response")
-            if isinstance(resp, Mapping) and str(resp.get("status", "completed")) != "completed":
-                self._fail(f"OpenAI Responses completion had non-completed status={resp.get('status')!r}.")
-                return
-            self._terminal_seen = True
-            self._terminal_reason = "response.completed"
-
-    def _ingest_anthropic(self, event: dict[str, Any]) -> None:
-        ev_type = str(event.get("type", ""))
-        if ev_type == "error":
-            self._fail(f"Anthropic stream error: {event.get('error')}")
-            return
-        if ev_type == "content_block_start":
-            idx = event.get("index", 0)
-            block = event.get("content_block")
-            if isinstance(block, Mapping) and str(block.get("type", "")) in ("tool_use", "server_tool_use", "mcp_tool_use"):
-                key = f"block:{idx}"
-                pending = self._get_or_create(key)
-                pending.call_id = str(block.get("id") or key)
-                pending.name = str(block.get("name") or "")
-                if isinstance((inp := block.get("input")), Mapping):
-                    pending.explicit_input = {str(k): v for k, v in inp.items()}
-        elif ev_type == "content_block_delta":
-            delta = event.get("delta")
-            if isinstance(delta, Mapping) and delta.get("type") == "input_json_delta":
-                pending = self._get_or_create(f"block:{event.get('index', 0)}")
-                if (partial := delta.get("partial_json")) is not None:
-                    pending.chunks.append(str(partial))
-                    pending.has_deltas = True
-        elif ev_type == "content_block_stop":
-            key = f"block:{event.get('index', 0)}"
-            if key in self._pending:
-                self._pending[key].completed = True
-        elif ev_type == "message_delta":
-            delta = event.get("delta")
-            if isinstance(delta, Mapping) and "stop_reason" in delta:
-                sr = delta.get("stop_reason")
-                if sr is None:
-                    self._fail("Anthropic stream ended with null stop_reason.")
-                elif str(sr) not in _VALID_ANTHROPIC_STOP_REASONS:
-                    self._fail(f"Anthropic stream terminated abnormally with stop_reason={sr!r}.")
-                else:
-                    self._terminal_reason = str(sr)
-        elif ev_type == "message_stop":
-            if not self._terminal_reason:
-                self._fail("Anthropic message_stop arrived without valid stop_reason in message_delta.")
-                return
-            self._terminal_seen = True
-
-    def _ingest_mcp(self, event: dict[str, Any]) -> None:
-        if event.get("error") is not None:
-            self._fail(f"MCP JSON-RPC error: {event['error']}")
-            return
-        method = str(event.get("method", ""))
-        if method == "notifications/cancelled":
-            self._fail("MCP tool invocation was cancelled.")
-            return
-        params = event.get("params")
-        if isinstance(params, Mapping) and (method.startswith("notifications/") or event.get("done") is False or params.get("partial") is True):
-            pending = self._get_or_create(str(params.get("callId") or params.get("id") or "mcp:0"))
-            if params.get("name"):
-                pending.name = str(params["name"])
-            if "delta" in params and params["delta"] is not None:
-                pending.chunks.append(str(params["delta"]))
-                pending.has_deltas = True
-            elif "arguments" in params and isinstance(params["arguments"], str):
-                pending.chunks.append(params["arguments"])
-                pending.has_deltas = True
+            delta = raw_event.get("delta")
+            if ev_type == "content_block_delta" and isinstance(delta, dict) and delta.get("type") == "input_json_delta":
+                slot = self._slot(idx_key)
+                self._append(slot, str(delta.get("partial_json", "")))
             return
 
-        raw_res = event.get("result")
-        res: dict[str, Any] = {str(k): v for k, v in raw_res.items()} if isinstance(raw_res, Mapping) else event
-        if res.get("isError") is True:
-            self._fail("MCP tool execution returned isError=True.")
-            return
-        if res.get("done") is False:
-            pending = self._get_or_create(str(res.get("id") or "mcp:0"))
-            if res.get("name"):
-                pending.name = str(res["name"])
-            if "arguments_delta" in res:
-                pending.chunks.append(str(res["arguments_delta"]))
-                pending.has_deltas = True
+        if ev_type in _TERMINAL_ANTHROPIC_TYPES:
+            self._provider = "anthropic"
+            self._seen_terminal = True
             return
 
-        tool_entries: list[Mapping[str, Any]] = []
-        for list_key in ("toolCalls", "tool_calls"):
-            if isinstance((raw_list := res.get(list_key)), list):
-                tool_entries.extend(item for item in raw_list if isinstance(item, Mapping))
-        if not tool_entries and isinstance((raw_content := res.get("content")), list):
-            tool_entries.extend(item for item in raw_content if isinstance(item, Mapping) and item.get("type") in ("tool_use", "tool_call"))
-        if not tool_entries and "name" in res:
-            tool_entries.append(res)
+        # OpenAI Chat Completions chunk
+        choices = raw_event.get("choices")
+        if isinstance(choices, list) and choices:
+            self._provider = "openai-chat"
+            first = choices[0]
+            if isinstance(first, dict):
+                delta = first.get("delta")
+                if isinstance(delta, dict):
+                    tc_list = delta.get("tool_calls")
+                    if isinstance(tc_list, list):
+                        for tc in tc_list:
+                            if not isinstance(tc, dict):
+                                continue
+                            idx_key = f"tc_{tc.get('index', 0)}"
+                            slot = self._slot(idx_key)
+                            if tc.get("id"):
+                                slot.call_id = str(tc["id"])
+                            fn_obj = tc.get("function")
+                            if isinstance(fn_obj, dict):
+                                if fn_obj.get("name"):
+                                    slot.name = str(fn_obj["name"])
+                                if fn_obj.get("arguments"):
+                                    self._append(slot, str(fn_obj["arguments"]))
+                finish_reason = first.get("finish_reason")
+                if isinstance(finish_reason, str) and finish_reason in _TERMINAL_CHAT_FINISHES:
+                    self._seen_terminal = True
+            return
 
-        for idx, entry in enumerate(tool_entries):
-            call_key = str(entry.get("id") or entry.get("callId") or f"mcp:{idx}")
-            pending = self._get_or_create(call_key)
-            pending.call_id = str(entry.get("id") or entry.get("callId") or call_key)
-            pending.name = str(entry.get("name") or pending.name)
-            args_val = entry.get("arguments") if "arguments" in entry else entry.get("input")
-            if isinstance(args_val, Mapping):
-                pending.explicit_input = {str(k): v for k, v in args_val.items()}
-            elif isinstance(args_val, str):
-                pending.chunks = [args_val]
-            pending.completed = True
-
-        self._terminal_seen = True
-        self._terminal_reason = "mcp.result"
-
-    def finalize(self) -> list[ToolCallDraft]:
-        if self._sse_data_lines:
-            self._flush_sse_buffer()
-        if self._failure_reason is not None:
-            raise StreamTruncationError(self._failure_reason)
-        if self._event_count == 0:
-            raise StreamTruncationError("Stream ended with zero events received (fail-closed).")
-        if not self._terminal_seen:
-            raise StreamTruncationError(f"Stream truncated before completion event (protocol={self.protocol}, done_marker={self._sse_done_marker}).")
-
-        verified: list[ToolCallDraft] = []
-        for key in self._order:
-            pending = self._pending[key]
-            if not pending.completed:
-                raise StreamTruncationError(f"Tool call {pending.name or key!r} did not receive a completion event.")
-            if not pending.name.strip():
-                raise StreamTruncationError(f"Tool call {key!r} is missing a tool name.")
-            if pending.has_deltas or pending.chunks:
-                raw_args = "".join(pending.chunks)
-                parsed_args = _parse_json_object(raw_args, f"{self.protocol}:{pending.name}")
-            elif pending.explicit_input is not None:
-                parsed_args = pending.explicit_input
-                raw_args = json.dumps(parsed_args, separators=(",", ":"))
+        # MCP-style direct event
+        if ev_type == "mcp.tool_call":
+            self._provider = "mcp"
+            call_id = str(raw_event.get("id", "mcp_0"))
+            slot = self._slot(call_id)
+            slot.name = str(raw_event.get("name", ""))
+            args_val = raw_event.get("arguments", {})
+            if isinstance(args_val, str):
+                self._append(slot, args_val)
             else:
-                raise StreamTruncationError(f"Tool call {pending.name!r} completed with missing arguments payload.")
-            verified.append(ToolCallDraft(pending.call_id or key, pending.name, parsed_args, raw_args, self.protocol))
-        return verified
+                self._append(slot, json.dumps(args_val))
+            if raw_event.get("done") is True:
+                self._seen_terminal = True
 
-    def evaluate(self) -> StreamGateResult:
-        try:
-            calls = self.finalize()
-            return StreamGateResult(True, self.protocol, "verified", self._terminal_reason or "completed", tuple(calls))
-        except StreamTruncationError as exc:
-            return StreamGateResult(False, self.protocol, "blocked", str(exc), ())
+    def finalize(self) -> StreamGateResult:
+        """Validate completion marker and JSON integrity, failing closed on any defect."""
+        if not self._seen_terminal:
+            raise StreamTruncationError("Stream ended before emitting a terminal completion event.")
+        drafts: list[ToolCallDraft] = []
+        for key in self._order:
+            slot = self._buffers[key]
+            if not slot.name.strip():
+                raise StreamTruncationError(f"Tool call '{slot.call_id}' is missing a function name.")
+            raw_json = "".join(slot.parts).strip() or "{}"
+            try:
+                decoded = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                raise StreamTruncationError(f"Tool call '{slot.name}' has truncated or invalid JSON arguments.") from exc
+            if not isinstance(decoded, dict):
+                raise StreamTruncationError(f"Tool call '{slot.name}' arguments must decode to a JSON object.")
+            drafts.append(ToolCallDraft(call_id=slot.call_id, name=slot.name, arguments=decoded))
+        return StreamGateResult(completed=True, calls=drafts, provider=self._provider)
 
 
-def guard_tool_stream(
-    events: Iterable[Mapping[str, Any] | str | Any],
-    protocol: str = "auto",
-    firewall: McpToolFirewall | None = None,
-) -> Iterator[ToolCallDraft]:
-    """Buffer an entire tool-call stream and yield verified calls after completion and policy screening."""
-    gate = StreamToolCallGate(protocol=protocol)
-    for event in events:
-        if isinstance(event, str) and (event.startswith(("data:", "event:", ":")) or event.strip() == ""):
-            gate.feed_sse_line(event)
-        else:
-            gate.feed_event(event)
-    calls = gate.finalize()
-    if firewall is not None:
-        for call in calls:
-            firewall.validate_call(call.name, call.arguments)
-    yield from calls
+def guard_tool_stream(events: Iterable[Mapping[str, object]], max_buffer_bytes: int = 1_048_576) -> StreamGateResult:
+    """Validate an entire stream iterable with fail-closed semantics."""
+    gate = StreamToolCallGate(max_buffer_bytes=max_buffer_bytes)
+    for ev in events:
+        gate.feed(ev)
+    return gate.finalize()
+
+
+def _canonical_tool_digest(tool_def: Mapping[str, object]) -> str:
+    canonical_obj = {
+        "name": str(tool_def.get("name", "")),
+        "description": str(tool_def.get("description", "")),
+        "inputSchema": tool_def.get("inputSchema", {}),
+    }
+    blob = json.dumps(canonical_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _scan_tool_metadata_poisoning(tool_def: Mapping[str, object]) -> str | None:
+    desc = str(tool_def.get("description", "") or "")
+    hit = _POISON_META_RE.search(desc)
+    if hit:
+        return f"poisoned description ({hit.group(0)[:40]})"
+    schema_txt = json.dumps(tool_def.get("inputSchema", {}), sort_keys=True)
+    hit_schema = _POISON_META_RE.search(schema_txt)
+    if hit_schema:
+        return f"poisoned inputSchema ({hit_schema.group(0)[:40]})"
+    return None
+
+
+class McpToolFirewall:
+    """Runtime MCP firewall: rug-pull pinning on every turn, poisoning scan, DLP, and HMAC handles."""
+
+    def __init__(
+        self,
+        workspace_dir: Path | None = None,
+        strict_allowlist: bool = True,
+        signing_key: bytes | None = None,
+    ) -> None:
+        self._workspace_dir = workspace_dir.resolve() if workspace_dir is not None else None
+        self._strict_allowlist = strict_allowlist
+        self._signing_key = signing_key if signing_key is not None else secrets.token_bytes(32)
+        self._pinned_hashes: dict[str, str] = {}
+        self._call_counts: dict[str, int] = {}
+
+    def pin_tools(self, tool_defs: Iterable[Mapping[str, object]]) -> dict[str, str]:
+        """Verify metadata safety and pin SHA-256 digests of initial tool definitions."""
+        for tdef in tool_defs:
+            tname = str(tdef.get("name", "")).strip()
+            if not tname:
+                raise McpPolicyError("Tool definition is missing a non-empty name.")
+            poison = _scan_tool_metadata_poisoning(tdef)
+            if poison is not None:
+                raise McpPolicyError(f"Tool '{tname}' rejected at pin time: {poison}.")
+            digest = _canonical_tool_digest(tdef)
+            existing = self._pinned_hashes.get(tname)
+            if existing is not None and not hmac.compare_digest(existing, digest):
+                raise McpPolicyError(f"Delayed rug-pull detected for tool '{tname}' during re-pin.")
+            self._pinned_hashes[tname] = digest
+        return dict(self._pinned_hashes)
+
+    def verify_tools(self, tool_defs: Iterable[Mapping[str, object]]) -> None:
+        """Re-verify tool definitions on every turn to block delayed rug-pull mutations."""
+        for tdef in tool_defs:
+            tname = str(tdef.get("name", "")).strip()
+            if not tname:
+                raise McpPolicyError("Tool definition is missing a non-empty name.")
+            poison = _scan_tool_metadata_poisoning(tdef)
+            if poison is not None:
+                raise McpPolicyError(f"Tool '{tname}' rejected on turn verification: {poison}.")
+            pinned = self._pinned_hashes.get(tname)
+            if pinned is None:
+                if self._strict_allowlist:
+                    raise McpPolicyError(f"Unpinned tool '{tname}' appeared after initial pin.")
+                continue
+            current = _canonical_tool_digest(tdef)
+            if not hmac.compare_digest(pinned, current):
+                turn = self._call_counts.get(tname, 0) + 1
+                raise McpPolicyError(
+                    f"Delayed rug-pull detected for tool '{tname}' at turn {turn}: definition hash changed."
+                )
+
+    def _inspect_value(self, key_hint: str, val: object) -> None:
+        if isinstance(val, dict):
+            for sub_k, sub_v in val.items():
+                self._inspect_value(str(sub_k), sub_v)
+            return
+        if isinstance(val, list):
+            for item in val:
+                self._inspect_value(key_hint, item)
+            return
+        if not isinstance(val, str):
+            return
+        if _DLP_SECRET_RE.search(val):
+            raise McpPolicyError(f"Argument '{key_hint}' blocked by DLP: secret token detected.")
+        low_key = key_hint.lower()
+        if low_key in ("cmd", "command", "shell", "exec", "args") and _SHELL_META_RE.search(val):
+            raise McpPolicyError(f"Argument '{key_hint}' blocked: shell metacharacter detected.")
+        if self._workspace_dir is not None and any(tag in low_key for tag in ("path", "file", "dir", "root", "cwd")):
+            candidate = Path(val)
+            resolved = candidate.resolve() if candidate.is_absolute() else (self._workspace_dir / candidate).resolve()
+            try:
+                resolved.relative_to(self._workspace_dir)
+            except ValueError as exc:
+                raise McpPolicyError(f"Argument '{key_hint}' escapes configured workspace root.") from exc
+
+    def inspect_call(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        latest_tool_def: Mapping[str, object] | None = None,
+    ) -> int:
+        """Inspect one runtime tool call, checking latest metadata for delayed rug pulls."""
+        if self._strict_allowlist and tool_name not in self._pinned_hashes:
+            raise McpPolicyError(f"Tool '{tool_name}' is not pinned in firewall allowlist.")
+        if latest_tool_def is not None:
+            self.verify_tools([latest_tool_def])
+        self._inspect_value("root", dict(arguments))
+        next_count = self._call_counts.get(tool_name, 0) + 1
+        self._call_counts[tool_name] = next_count
+        return next_count
+
+    def bind_state_handle(self, raw_handle: str, principal_id: str) -> str:
+        """Sign an opaque MCP 2026-07-28 state handle bound to a specific principal."""
+        if not raw_handle or not principal_id:
+            raise McpPolicyError("Both handle and principal_id must be non-empty.")
+        mac = hmac.new(self._signing_key, f"{principal_id}:{raw_handle}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{raw_handle}.{mac}"
+
+    def verify_state_handle(self, signed_handle: str, principal_id: str) -> str:
+        """Verify HMAC integrity and principal binding of a returned state handle."""
+        if "." not in signed_handle or not principal_id:
+            raise McpPolicyError("Malformed or unbound state handle.")
+        raw_handle, sig = signed_handle.rsplit(".", 1)
+        expected = hmac.new(
+            self._signing_key,
+            f"{principal_id}:{raw_handle}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            raise McpPolicyError("State handle integrity or principal-binding verification failed.")
+        return raw_handle

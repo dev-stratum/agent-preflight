@@ -1,24 +1,30 @@
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 
-from agent_preflight.cli import scan_paths
-from benchmarks.evaluate import evaluate_corpus
+from agent_preflight.cli import main
 
-BENCH_DIR = Path(__file__).resolve().parent.parent / "benchmarks"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-
-def test_polyglot_benchmark_precision_and_recall() -> None:
-    metrics = evaluate_corpus(BENCH_DIR)
-    assert metrics.expected_total > 0
-    assert metrics.false_positives == 0
-    assert metrics.false_negatives == 0
-    assert metrics.precision == 1.0
-    assert metrics.recall == 1.0
+from benchmarks.evaluate import evaluate  # noqa: E402
 
 
-def test_integrations_scan_with_zero_findings() -> None:
-    integrations_dir = BENCH_DIR.parent / "integrations"
-    report = scan_paths([str(integrations_dir)], anchor_dir=BENCH_DIR.parent)
-    assert report.files_scanned == 3
-    assert report.total_count == 0
+def test_benchmark_suite_strict_zero_fp_zero_fn() -> None:
+    _tp, fp, fn, precision, recall, _ms = evaluate(strict=True)
+    assert fp == 0
+    assert fn == 0
+    assert precision == 100.0
+    assert recall == 100.0
+
+
+def test_integrations_reference_adapters_zero_findings(capsys: object) -> None:
+    rc = main(["--format", "json", "--fail-on", "note", str(REPO_ROOT / "integrations")])
+    assert rc == 0
+    captured = capsys.readouterr()  # type: ignore[attr-defined]
+    payload = json.loads(captured.out)
+    assert payload["files_scanned"] == 3
+    assert payload["findings"] == []

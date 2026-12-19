@@ -1,168 +1,162 @@
+"""Core data models shared across scanners, taint graph, exporters, and CLI."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+
+TOOL_VERSION = "0.3.0"
 
 
 class Severity(str, Enum):
-    """Severity levels aligned with SARIF 2.1.0 and CI gating."""
+    """Normalized finding severity."""
 
     ERROR = "error"
     WARNING = "warning"
     NOTE = "note"
 
-    @property
-    def rank(self) -> int:
-        if self is Severity.ERROR:
-            return 3
-        if self is Severity.WARNING:
-            return 2
-        return 1
+
+SEVERITY_RANK: dict[Severity, int] = {
+    Severity.NOTE: 1,
+    Severity.WARNING: 2,
+    Severity.ERROR: 3,
+}
 
 
 class Category(str, Enum):
-    """Logical rule categories."""
+    """High-level finding category."""
 
-    API_LIFECYCLE = "api-lifecycle"
-    RESPONSES_MIGRATION = "responses-migration"
-    CACHE_AND_COST = "cache-and-cost"
+    MIGRATION = "migration"
     RELIABILITY = "reliability"
-    SAFETY = "safety"
-    SECURITY_TAINT = "security-taint"
-    SUPPLY_CHAIN = "supply-chain"
+    SECURITY = "security"
+    SUPPLY_CHAIN = "supply_chain"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class TaintHop:
-    """Single propagation step in a source-to-sink taint flow."""
+    """Single step in an intra- or cross-file taint flow."""
 
     file_path: str
     line: int
-    column: int
-    label: str
-    snippet: str = ""
+    symbol: str
+    role: str
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, object]:
+        """Serialize taint hop for JSON output."""
         return {
             "file_path": self.file_path,
             "line": self.line,
-            "column": self.column,
-            "label": self.label,
-            "snippet": self.snippet,
+            "symbol": self.symbol,
+            "role": self.role,
         }
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class RuleMetadata:
-    """Static definition metadata for a preflight audit rule."""
+    """Static rule description and taxonomy metadata."""
 
     rule_id: str
     name: str
     short_description: str
-    full_description: str
     category: Category
     default_severity: Severity
-    security_severity: str
-    precision: str
-    tags: tuple[str, ...]
-    recommendation: str
-    cwe_id: str = ""
-    confidence: str = "high"
+    cwe_id: str | None = None
+    confidence: str = "medium"
+    help_uri: str = "https://github.com/dev-stratum/agent-preflight#what-v030-checks-23-rules"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
+class FunctionSummary:
+    """Inter-procedural taint summary for a single function definition."""
+
+    name: str
+    file_path: str
+    line: int
+    param_names: tuple[str, ...]
+    sink_rules_by_param: tuple[tuple[int, str, int, str], ...] = ()
+    returns_param_indices: tuple[int, ...] = ()
+    returns_tainted_source: bool = False
+
+
+@dataclass(frozen=True)
 class Finding:
-    """Single static analysis finding emitted by a scanner."""
+    """Single diagnostic finding emitted by a scanner."""
 
     rule_id: str
     severity: Severity
+    category: Category
     message: str
     file_path: str
     line: int
     column: int = 1
     end_line: int | None = None
-    end_column: int | None = None
     snippet: str = ""
-    recommendation: str = ""
+    remediation: str = ""
+    cwe_id: str | None = None
+    confidence: str = "medium"
+    taint_hops: tuple[TaintHop, ...] = ()
     fingerprint: str = ""
-    confidence: str = "high"
-    cwe_id: str = ""
-    taint_trace: tuple[TaintHop, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    @property
+    def resolved_end_line(self) -> int:
+        """Return end line guaranteed to be >= start line."""
+        if self.end_line is None or self.end_line < self.line:
+            return self.line
+        return self.end_line
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize finding into a plain JSON-compatible dictionary."""
+        return {
             "rule_id": self.rule_id,
             "severity": self.severity.value,
-            "confidence": self.confidence,
+            "category": self.category.value,
             "message": self.message,
             "file_path": self.file_path,
             "line": self.line,
             "column": self.column,
+            "end_line": self.resolved_end_line,
+            "snippet": self.snippet,
+            "remediation": self.remediation,
+            "cwe_id": self.cwe_id,
+            "confidence": self.confidence,
+            "taint_hops": [hop.to_dict() for hop in self.taint_hops],
+            "fingerprint": self.fingerprint,
         }
-        if self.end_line is not None:
-            payload["end_line"] = self.end_line
-        if self.end_column is not None:
-            payload["end_column"] = self.end_column
-        if self.cwe_id:
-            payload["cwe_id"] = self.cwe_id
-        if self.snippet:
-            payload["snippet"] = self.snippet
-        if self.recommendation:
-            payload["recommendation"] = self.recommendation
-        if self.fingerprint:
-            payload["fingerprint"] = self.fingerprint
-        if self.taint_trace:
-            payload["taint_trace"] = [hop.to_dict() for hop in self.taint_trace]
-        return payload
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass
 class ScanReport:
-    """Aggregated report across all scanned files."""
+    """Aggregated scan output across one or more target files."""
 
-    findings: tuple[Finding, ...]
-    files_scanned: int
+    findings: list[Finding] = field(default_factory=list)
+    files_scanned: int = 0
     suppressed_count: int = 0
-    tool_version: str = "0.2.1"
-    extra_metadata: dict[str, str] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for item in self.findings if item.severity == Severity.ERROR)
+
+    @property
+    def warning_count(self) -> int:
+        return sum(1 for item in self.findings if item.severity == Severity.WARNING)
+
+    @property
+    def note_count(self) -> int:
+        return sum(1 for item in self.findings if item.severity == Severity.NOTE)
 
     @property
     def total_count(self) -> int:
         return len(self.findings)
 
-    @property
-    def error_count(self) -> int:
-        return sum(1 for item in self.findings if item.severity is Severity.ERROR)
-
-    @property
-    def warning_count(self) -> int:
-        return sum(1 for item in self.findings if item.severity is Severity.WARNING)
-
-    @property
-    def note_count(self) -> int:
-        return sum(1 for item in self.findings if item.severity is Severity.NOTE)
-
-    def should_fail(self, fail_on: str) -> bool:
+    def has_failures(self, fail_on: str) -> bool:
+        """Return True if any finding meets or exceeds the fail threshold."""
         normalized = fail_on.strip().lower()
         if normalized == "none":
             return False
-        threshold_map = {"error": Severity.ERROR.rank, "warning": Severity.WARNING.rank, "note": Severity.NOTE.rank}
-        threshold = threshold_map.get(normalized)
-        if threshold is None:
-            raise ValueError(f"Unsupported fail_on threshold: {fail_on!r}")
-        return any(item.severity.rank >= threshold for item in self.findings)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "tool_version": self.tool_version,
-            "files_scanned": self.files_scanned,
-            "suppressed_count": self.suppressed_count,
-            "summary": {
-                "total": self.total_count,
-                "errors": self.error_count,
-                "warnings": self.warning_count,
-                "notes": self.note_count,
-            },
-            "findings": [item.to_dict() for item in self.findings],
-        }
+        threshold = {
+            "error": SEVERITY_RANK[Severity.ERROR],
+            "warning": SEVERITY_RANK[Severity.WARNING],
+            "note": SEVERITY_RANK[Severity.NOTE],
+        }.get(normalized, SEVERITY_RANK[Severity.ERROR])
+        return any(SEVERITY_RANK[item.severity] >= threshold for item in self.findings)

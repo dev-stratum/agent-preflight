@@ -1,386 +1,471 @@
+"""Command-line entry point for agent-preflight."""
+
 from __future__ import annotations
 
 import argparse
-import fnmatch
+import hashlib
 import json
-import os
+import re
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
-from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Sequence
 
 from agent_preflight.codemod import run_codemods
 from agent_preflight.import_graph import ProjectSymbolGraph
 from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source
-from agent_preflight.models import Finding, ScanReport, Severity
+from agent_preflight.models import TOOL_VERSION, Finding, ScanReport, Severity
 from agent_preflight.polyglot_scanner import scan_clike_source
 from agent_preflight.py_scanner import scan_python_source
-from agent_preflight.rules import ModelRetirement
-from agent_preflight.sarif import build_codex_csv, build_codex_findings_json, format_markdown_pr, sarif_to_json
+from agent_preflight.sarif import (
+    build_codex_csv,
+    build_codex_findings_json,
+    build_sarif_report,
+    format_github_annotations,
+    format_markdown_pr,
+    sarif_to_json,
+    validate_codex_csv,
+    validate_codex_findings_json,
+)
 
-TOOL_VERSION = "0.2.1"
-
-CODE_EXTENSIONS: dict[str, str] = {
-    ".py": "python",
-    ".ts": "js",
-    ".tsx": "js",
-    ".js": "js",
-    ".mjs": "js",
-    ".cjs": "js",
-    ".go": "go",
-    ".rs": "rust",
-}
-DEFAULT_EXCLUDES: frozenset[str] = frozenset({
-    ".git", "__pycache__", "node_modules", "dist", "build",
-    ".venv", "venv", ".mypy_cache", ".pytest_cache", ".tox", ".eggs",
+_PY_EXTS: frozenset[str] = frozenset({".py"})
+_JS_EXTS: frozenset[str] = frozenset({".ts", ".tsx", ".js", ".mjs", ".cjs"})
+_GO_EXTS: frozenset[str] = frozenset({".go"})
+_RS_EXTS: frozenset[str] = frozenset({".rs"})
+_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "target",
 })
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def _to_display_path(file_path: Path, anchor_dir: Path, fallback_root: Path | None = None) -> str:
-    resolved_file = file_path.resolve()
-    for base in (anchor_dir, fallback_root):
-        if base is None:
-            continue
-        try:
-            rel = resolved_file.relative_to(base.resolve()).as_posix()
-            if rel != ".":
-                return rel
-        except ValueError:
-            continue
-    return file_path.name
+def _find_project_config(start_dir: Path) -> Path | None:
+    """Walk parent directories looking for .preflight.json, stopping at .git or root."""
+    cur = start_dir.resolve()
+    while True:
+        candidate = cur / ".preflight.json"
+        if candidate.is_file():
+            return candidate
+        if (cur / ".git").exists():
+            return None
+        parent = cur.parent
+        if parent == cur:
+            return None
+        cur = parent
 
 
-def _is_excluded(rel_or_name: str, parts: tuple[str, ...], excludes: frozenset[str]) -> bool:
-    if any(part in excludes for part in parts):
+def _load_project_config(start_dir: Path) -> tuple[dict[str, object], Path | None]:
+    cfg_file = _find_project_config(start_dir)
+    if cfg_file is None:
+        return ({}, None)
+    try:
+        loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ({}, cfg_file.parent)
+    return (loaded if isinstance(loaded, dict) else {}, cfg_file.parent)
+
+
+def _is_scannable_file(target_file: Path) -> bool:
+    ext = target_file.suffix.lower()
+    if ext in _PY_EXTS or ext in _JS_EXTS or ext in _GO_EXTS or ext in _RS_EXTS:
         return True
-    return any(fnmatch.fnmatch(rel_or_name, pat) or any(fnmatch.fnmatch(p, pat) for p in parts) for pat in excludes)
+    return is_manifest_target(target_file)
 
 
-def _discover_files(targets: Sequence[str], excludes: frozenset[str], anchor_dir: Path) -> list[tuple[Path, str]]:
-    discovered: list[tuple[Path, str]] = []
-    seen_resolved: set[Path] = set()
-    for raw_target in targets:
-        target = Path(raw_target)
-        if not target.exists():
-            raise FileNotFoundError(f"Scan target does not exist: {raw_target}")
-        if target.is_file():
-            resolved = target.resolve()
-            if (target.suffix.lower() in CODE_EXTENSIONS or is_manifest_target(target)) and resolved not in seen_resolved:
-                seen_resolved.add(resolved)
-                discovered.append((resolved, _to_display_path(resolved, anchor_dir)))
+def _is_excluded(target_file: Path, base_dir: Path, excludes: list[str]) -> bool:
+    if not excludes:
+        return False
+    posix_full = target_file.resolve().as_posix()
+    try:
+        posix_rel = target_file.resolve().relative_to(base_dir.resolve()).as_posix()
+    except ValueError:
+        posix_rel = posix_full
+    for pattern in excludes:
+        norm = pattern.strip().replace("\\", "/").strip("/")
+        if not norm:
             continue
-        resolved_target = target.resolve()
-        for root_str, dirnames, filenames in os.walk(target):
-            root_path = Path(root_str)
-            dirnames[:] = sorted(
-                d for d in dirnames
-                if not _is_excluded(_to_display_path(root_path / d, anchor_dir, resolved_target), (root_path / d).parts, excludes)
-            )
-            for fname in sorted(filenames):
-                fpath = root_path / fname
-                if fpath.suffix.lower() not in CODE_EXTENSIONS and not is_manifest_target(fpath):
-                    continue
-                display = _to_display_path(fpath, anchor_dir, resolved_target)
-                if _is_excluded(display, fpath.parts, excludes):
-                    continue
-                resolved = fpath.resolve()
-                if resolved not in seen_resolved:
-                    seen_resolved.add(resolved)
-                    discovered.append((resolved, display))
-    discovered.sort(key=lambda item: item[1])
+        if norm in posix_rel or norm in posix_full:
+            return True
+    return False
+
+
+def _collect_targets(raw_paths: Sequence[str], base_dir: Path, excludes: list[str]) -> list[Path]:
+    discovered: list[Path] = []
+    seen: set[Path] = set()
+    for raw_entry in raw_paths:
+        entry = Path(raw_entry)
+        resolved = entry.resolve() if entry.exists() else (base_dir / raw_entry).resolve()
+        if not resolved.exists():
+            continue
+        if resolved.is_file():
+            if _is_scannable_file(resolved) and not _is_excluded(resolved, base_dir, excludes) and resolved not in seen:
+                seen.add(resolved)
+                discovered.append(resolved)
+            continue
+        for sub_file in sorted(resolved.rglob("*")):
+            if not sub_file.is_file():
+                continue
+            if any(part in _SKIP_DIRS or part.endswith(".egg-info") for part in sub_file.parts):
+                continue
+            abs_sub = sub_file.resolve()
+            if _is_scannable_file(abs_sub) and not _is_excluded(abs_sub, base_dir, excludes) and abs_sub not in seen:
+                seen.add(abs_sub)
+                discovered.append(abs_sub)
     return discovered
 
 
-def _load_project_config(cfg_dir: Path) -> dict[str, Any]:
-    cfg_file = cfg_dir / ".preflight.json"
-    if not cfg_file.is_file():
-        return {}
-    try:
-        parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict):
-            return {str(k): v for k, v in parsed.items()}
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return {}
-
-
-def _parse_custom_retirements(raw: object) -> dict[str, ModelRetirement]:
-    out: dict[str, ModelRetirement] = {}
-    if not isinstance(raw, Mapping):
-        return out
-    for model_id, meta in raw.items():
-        if not isinstance(meta, Mapping):
+def _parse_unified_diff_hunks(diff_text: str) -> dict[str, set[int]]:
+    """Map changed relative POSIX file paths to exact added/modified 1-based line numbers."""
+    changed: dict[str, set[int]] = {}
+    cur_file: str | None = None
+    for line_txt in diff_text.splitlines():
+        if line_txt.startswith("+++ b/"):
+            cur_file = line_txt[6:].strip().replace("\\", "/")
+            changed.setdefault(cur_file, set())
             continue
-        shutdown_date = str(meta.get("shutdown_date", "")).strip()
-        replacement = str(meta.get("replacement", "gpt-6.2-astra")).strip()
-        if shutdown_date:
-            out[str(model_id).strip().lower()] = ModelRetirement(
-                str(model_id), shutdown_date, "deprecated", replacement, Severity.WARNING
-            )
-    return out
+        if line_txt.startswith("+++ /dev/null"):
+            cur_file = None
+            continue
+        if cur_file is not None:
+            hit = _HUNK_HEADER_RE.match(line_txt)
+            if hit:
+                start_ln = int(hit.group(1))
+                count = int(hit.group(2)) if hit.group(2) is not None else 1
+                if count > 0:
+                    changed[cur_file].update(range(start_ln, start_ln + count))
+    return changed
 
 
-def _git_changed_files(base_ref: str, staged: bool, anchor_dir: Path) -> set[str]:
-    cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR"]
+def _git_diff_hunks(repo_root: Path, diff_ref: str | None, staged: bool) -> tuple[dict[str, set[int]] | None, str | None]:
+    git_args = ["git", "diff", "-U0", "--no-color"]
     if staged:
-        cmd.append("--cached")
-    elif base_ref:
-        cmd.append(f"{base_ref}...HEAD")
-    proc = subprocess.run(cmd, cwd=anchor_dir, capture_output=True, text=True, check=False)
+        git_args.append("--cached")
+    elif diff_ref:
+        git_args.append(diff_ref)
+    try:
+        proc = subprocess.run(
+            git_args,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (None, f"Failed to execute git diff: {exc}")
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff failed: {proc.stderr.strip() or 'not a git repository'}")
-    return {line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()}
+        err_txt = proc.stderr.strip() or f"git diff exited with {proc.returncode}"
+        return (None, err_txt)
+    return (_parse_unified_diff_hunks(proc.stdout), None)
 
 
-def scan_paths(
-    targets: Sequence[str],
-    excludes: Iterable[str] = DEFAULT_EXCLUDES,
-    disabled_rules: Iterable[str] = (),
-    anchor_dir: Path | None = None,
-    baseline_fingerprints: Iterable[str] = (),
-    extra_retirements: Mapping[str, ModelRetirement] | None = None,
-    reference_date: date | None = None,
-    only_rel_paths: set[str] | None = None,
-) -> ScanReport:
-    """Scan Python, TS/JS, Go, Rust, MCP/Agent Skill manifests, and GitHub Actions workflows."""
-    anchor = (anchor_dir or Path.cwd()).resolve()
-    exclude_set = frozenset(item.strip() for item in excludes if item.strip())
-    disabled_set = frozenset(item.strip().upper() for item in disabled_rules if item.strip())
-    baseline_set = frozenset(item.strip() for item in baseline_fingerprints if item.strip())
-    files = _discover_files(targets, exclude_set, anchor)
-    symbol_graph = ProjectSymbolGraph.build(files)
+def _compute_finding_hash(item: Finding, base_dir: Path) -> str:
+    try:
+        rel = Path(item.file_path).resolve().relative_to(base_dir.resolve()).as_posix()
+    except (ValueError, OSError):
+        rel = item.file_path.replace("\\", "/")
+    material = f"{item.rule_id}|{rel}|{item.snippet.strip()}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
-    if only_rel_paths is not None:
-        files = [(ap, dp) for ap, dp in files if dp in only_rel_paths]
 
-    all_findings: list[Finding] = []
-    suppressed_total = 0
-    for abs_file, display_path in files:
+def _parse_custom_retirements(raw_cfg: object) -> dict[str, tuple[str, str, str]]:
+    parsed: dict[str, tuple[str, str, str]] = {}
+    if not isinstance(raw_cfg, dict):
+        return parsed
+    for model_id, spec in raw_cfg.items():
+        if isinstance(spec, dict) and isinstance(spec.get("sunset"), str):
+            repl = str(spec.get("replacement", "supported model"))
+            note = str(spec.get("note", "Custom policy retirement."))
+            parsed[str(model_id)] = (str(spec["sunset"]), repl, note)
+    return parsed
+
+
+def _format_text(report: ScanReport, base_dir: Path) -> str:
+    lines: list[str] = []
+    for item in report.findings:
         try:
-            source = abs_file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-
-        ext = abs_file.suffix.lower()
-        if is_manifest_target(abs_file):
-            file_findings, suppressed = scan_manifest_source(source, display_path)
-        elif ext == ".py":
-            imp_str, imp_num = symbol_graph.resolve_for_file(source, ext)
-            file_findings, suppressed = scan_python_source(
-                source, display_path,
-                initial_str_vars=imp_str,
-                initial_num_vars=imp_num,
-                extra_retirements=extra_retirements,
-                reference_date=reference_date,
-            )
-        else:
-            lang = CODE_EXTENSIONS.get(ext, "js")
-            imp_str, imp_num = symbol_graph.resolve_for_file(source, ext) if lang == "js" else ({}, {})
-            file_findings, suppressed = scan_clike_source(
-                source, display_path, lang=lang,
-                initial_str_vars=imp_str,
-                initial_num_vars=imp_num,
-                extra_retirements=extra_retirements,
-                reference_date=reference_date,
-            )
-
-        suppressed_total += suppressed
-        for finding in file_findings:
-            if finding.rule_id in disabled_set:
-                continue
-            if finding.fingerprint and finding.fingerprint in baseline_set:
-                suppressed_total += 1
-                continue
-            all_findings.append(finding)
-
-    all_findings.sort(key=lambda f: (f.file_path, f.line, f.column, f.rule_id))
-    return ScanReport(tuple(all_findings), len(files), suppressed_total, TOOL_VERSION)
-
-
-def format_text_report(report: ScanReport) -> str:
-    lines: list[str] = []
-    for f in report.findings:
-        cwe_tag = f" ({f.cwe_id})" if f.cwe_id else ""
-        lines.append(f"{f.file_path}:{f.line}:{f.column}: [{f.severity.value.upper()}] {f.rule_id}{cwe_tag} {f.message}")
-        for hop in f.taint_trace[:-1]:
-            lines.append(f"  trace: {hop.file_path}:{hop.line} {hop.label}")
-        if f.recommendation:
-            lines.append(f"  fix: {f.recommendation}")
+            rel = Path(item.file_path).resolve().relative_to(base_dir.resolve()).as_posix()
+        except (ValueError, OSError):
+            rel = item.file_path.replace("\\", "/")
+        lines.append(f"{rel}:{item.line}:{item.column} [{item.severity.value.upper()}] {item.rule_id}: {item.message}")
+        if item.taint_hops:
+            chain = " -> ".join(f"{Path(h.file_path).name}:{h.line}({h.symbol})" for h in item.taint_hops)
+            lines.append(f"  flow: {chain}")
     lines.append(
-        f"agent-preflight: scanned {report.files_scanned} file(s), "
+        f"Scanned {report.files_scanned} file(s): "
         f"{report.error_count} error(s), {report.warning_count} warning(s), "
         f"{report.note_count} note(s), {report.suppressed_count} suppressed."
     )
     return "\n".join(lines) + "\n"
 
 
-def _escape_github_data(text: str) -> str:
-    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-
-
-def format_github_annotations(report: ScanReport) -> str:
-    lines: list[str] = []
-    for f in report.findings:
-        cmd = "error" if f.severity is Severity.ERROR else ("warning" if f.severity is Severity.WARNING else "notice")
-        msg = f"{f.rule_id}: {f.message} ({f.recommendation})" if f.recommendation else f"{f.rule_id}: {f.message}"
-        lines.append(f"::{cmd} file={f.file_path},line={f.line},col={f.column}::{_escape_github_data(msg)}")
-    lines.append(
-        f"agent-preflight: scanned {report.files_scanned} file(s), "
-        f"{report.error_count} error(s), {report.warning_count} warning(s), "
-        f"{report.note_count} note(s), {report.suppressed_count} suppressed."
-    )
-    return "\n".join(lines) + "\n"
-
-
-def format_report(report: ScanReport, output_format: str) -> str:
-    fmt = output_format.strip().lower()
-    if fmt == "text":
-        return format_text_report(report)
-    if fmt == "json":
-        return json.dumps(report.to_dict(), indent=2) + "\n"
-    if fmt == "sarif":
-        return sarif_to_json(report)
-    if fmt == "github":
-        return format_github_annotations(report)
-    if fmt == "codex-csv":
-        return build_codex_csv(report)
-    if fmt == "codex-json":
-        return build_codex_findings_json(report)
-    if fmt == "markdown-pr":
-        return format_markdown_pr(report)
-    raise ValueError(f"Unsupported output format: {output_format!r}")
-
-
-def _load_baseline(baseline_file: str) -> set[str]:
-    if not baseline_file:
-        return set()
-    bpath = Path(baseline_file)
-    if not bpath.is_file():
-        raise FileNotFoundError(f"Baseline file not found: {baseline_file}")
-    data = json.loads(bpath.read_text(encoding="utf-8"))
-    if isinstance(data, dict) and isinstance(data.get("fingerprints"), list):
-        return {str(item) for item in data["fingerprints"]}
-    if isinstance(data, list):
-        return {str(item) for item in data}
-    return set()
-
-
-def _write_baseline(baseline_file: str, report: ScanReport) -> None:
-    bpath = Path(baseline_file)
-    bpath.parent.mkdir(parents=True, exist_ok=True)
-    fps = sorted({f.fingerprint for f in report.findings if f.fingerprint})
-    payload = {"tool_version": report.tool_version, "fingerprints": fps}
-    with bpath.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(payload, indent=2) + "\n")
+def _write_github_output(out_file: str, report: ScanReport) -> None:
+    target = Path(out_file)
+    entries = [
+        f"findings_count={report.total_count}",
+        f"error_count={report.error_count}",
+        f"warning_count={report.warning_count}",
+        f"files_scanned={report.files_scanned}",
+    ]
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write("\n".join(entries) + "\n")
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agent-preflight", description="Polyglot AI/MCP security, taint, codemod, and lifecycle scanner.")
+    parser = argparse.ArgumentParser(
+        prog="agent-preflight",
+        description="Zero-dependency polyglot AI/MCP security, taint, codemod, and migration verification suite.",
+    )
     parser.add_argument("paths", nargs="*", default=["."], help="Files or directories to scan.")
-    parser.add_argument("--format", choices=("text", "json", "sarif", "github", "codex-csv", "codex-json", "markdown-pr"), default="text", help="Primary output format.")
-    parser.add_argument("-o", "--output", default="", help="Write primary output to a file path.")
-    parser.add_argument("--sarif-out", default="", help="Additionally write a SARIF 2.1.0 JSON report to this path.")
-    parser.add_argument("--fail-on", choices=("error", "warning", "note", "none"), default="", help="Minimum severity to exit non-zero (default: error).")
-    parser.add_argument("--exclude", default="", help="Comma-separated directory names or glob patterns to exclude.")
-    parser.add_argument("--no-default-excludes", action="store_true", help="Disable built-in exclude directories.")
-    parser.add_argument("--disable", default="", help="Comma-separated rule IDs to skip.")
-    parser.add_argument("--baseline", default="", help="Path to JSON baseline fingerprint file to suppress.")
-    parser.add_argument("--write-baseline", default="", help="Write current finding fingerprints to a JSON baseline file.")
-    parser.add_argument("--diff", default="", help="Scan only files modified relative to git base ref (e.g., origin/main).")
-    parser.add_argument("--staged", action="store_true", help="Scan only git-staged files.")
-    parser.add_argument("--fix", action="store_true", help="Apply deterministic GPT-6.2 migration codemods on disk.")
-    parser.add_argument("--fix-dry-run", action="store_true", help="Preview deterministic GPT-6.2 migration diffs without writing.")
-    parser.add_argument("--github-output", default="", help="Append summary outputs to GITHUB_OUTPUT.")
-    parser.add_argument("-V", "--version", action="version", version=f"agent-preflight {TOOL_VERSION}")
+    parser.add_argument("--version", action="version", version=f"agent-preflight {TOOL_VERSION}")
+    parser.add_argument(
+        "--format",
+        choices=("text", "json", "sarif", "github", "codex-csv", "codex-json", "markdown-pr"),
+        default="text",
+        help="Output format.",
+    )
+    parser.add_argument("--fail-on", choices=("error", "warning", "note", "none"), default=None)
+    parser.add_argument("--sarif-out", default="", help="Optional path to also write a SARIF 2.1.0 report.")
+    parser.add_argument("--github-output", default="", help="Optional path to append GitHub Actions outputs.")
+    parser.add_argument("--baseline", default="", help="Path to baseline JSON suppressing acknowledged findings.")
+    parser.add_argument("--write-baseline", default="", help="Write current finding fingerprints to a baseline JSON.")
+    parser.add_argument("--exclude", default="", help="Comma-separated path fragments to exclude.")
+    parser.add_argument("--disable", default="", help="Comma-separated rule IDs to disable.")
+    parser.add_argument("--diff", default="", help="Scan only changed line hunks against the given git ref.")
+    parser.add_argument("--staged", action="store_true", help="Scan only staged git line hunks.")
+    parser.add_argument("--fix", action="store_true", help="Apply deterministic AST/token-span codemods in place.")
+    parser.add_argument("--fix-dry-run", action="store_true", help="Print unified diffs for deterministic codemods.")
+    parser.add_argument("--verify-codex-schema", action="store_true", help="Validate codex-csv/codex-json exports against live schema rules.")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point returning exit code 0 (clean), 1 (findings), or 2 (usage/error)."""
     parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
-    cfg = _load_project_config(Path.cwd())
+    opts = parser.parse_args(argv)
+    cwd = Path.cwd().resolve()
+    cfg, cfg_root = _load_project_config(cwd)
+    base_dir = cfg_root if cfg_root is not None else cwd
 
-    excludes: set[str] = set() if args.no_default_excludes else set(DEFAULT_EXCLUDES)
-    if isinstance(cfg.get("exclude"), list):
-        excludes.update(str(item).strip() for item in cfg["exclude"] if str(item).strip())
-    if (raw_exclude := str(args.exclude)):
-        excludes.update(item.strip() for item in raw_exclude.split(",") if item.strip())
+    fail_on = str(opts.fail_on if opts.fail_on is not None else cfg.get("fail_on", "error")).lower()
+    raw_cfg_excl = cfg.get("exclude", [])
+    excludes: list[str] = [str(x) for x in raw_cfg_excl] if isinstance(raw_cfg_excl, list) else []
+    if opts.exclude:
+        excludes.extend([seg.strip() for seg in opts.exclude.split(",") if seg.strip()])
 
-    disabled: list[str] = []
-    if isinstance(cfg.get("disable"), list):
-        disabled.extend(str(item).strip().upper() for item in cfg["disable"] if str(item).strip())
-    disabled.extend(item.strip().upper() for item in str(args.disable).split(",") if item.strip())
+    raw_cfg_dis = cfg.get("disable", [])
+    disabled: set[str] = {str(x).strip().upper() for x in raw_cfg_dis} if isinstance(raw_cfg_dis, list) else set()
+    if opts.disable:
+        disabled.update({seg.strip().upper() for seg in opts.disable.split(",") if seg.strip()})
 
-    targets = [str(p) for p in args.paths]
-    baseline_arg = str(args.baseline) or str(cfg.get("baseline", ""))
-    fail_on_val = str(args.fail_on) or str(cfg.get("fail_on", "error"))
     custom_retirements = _parse_custom_retirements(cfg.get("custom_retirements"))
 
-    if args.fix or args.fix_dry_run:
-        try:
-            files = _discover_files(targets, frozenset(excludes), Path.cwd().resolve())
-            patches = run_codemods(files, apply_changes=bool(args.fix))
-        except (FileNotFoundError, OSError) as exc:
-            print(f"agent-preflight error: {exc}", file=sys.stderr)
+    hunk_filter: dict[str, set[int]] | None = None
+    if opts.staged or opts.diff:
+        hunk_filter, git_err = _git_diff_hunks(base_dir, opts.diff or None, bool(opts.staged))
+        if git_err is not None:
+            print(f"agent-preflight error: {git_err}", file=sys.stderr)
             return 2
-        if not patches:
-            sys.stdout.write("agent-preflight codemod: no applicable GPT-6.2 rewrites found.\n")
-            return 0
-        for p in patches:
-            sys.stdout.write(p.diff)
-        action = "Applied" if args.fix else "Previewed"
-        sys.stdout.write(f"agent-preflight codemod: {action} {sum(p.replacements_count for p in patches)} replacement(s) across {len(patches)} file(s).\n")
+
+    targets = _collect_targets(opts.paths, base_dir, excludes)
+    if hunk_filter is not None:
+        filtered_targets: list[Path] = []
+        for tgt in targets:
+            try:
+                rel_p = tgt.resolve().relative_to(base_dir.resolve()).as_posix()
+            except ValueError:
+                rel_p = tgt.as_posix()
+            if rel_p in hunk_filter:
+                filtered_targets.append(tgt)
+        targets = filtered_targets
+
+    if opts.fix or opts.fix_dry_run:
+        patches = run_codemods(targets, apply_changes=bool(opts.fix))
+        for patch in patches:
+            sys.stdout.write(patch.diff)
+        action_word = "Applied" if opts.fix else "Previewed"
+        print(f"{action_word} {sum(p.changes for p in patches)} edit(s) across {len(patches)} file(s).", file=sys.stderr)
         return 0
 
-    try:
-        only_rel: set[str] | None = None
-        if args.staged or str(args.diff):
-            only_rel = _git_changed_files(str(args.diff), bool(args.staged), Path.cwd().resolve())
-        baseline_fps = _load_baseline(baseline_arg)
-        report = scan_paths(
-            targets=targets,
-            excludes=excludes,
-            disabled_rules=disabled,
-            baseline_fingerprints=baseline_fps,
-            extra_retirements=custom_retirements or None,
-            only_rel_paths=only_rel,
-        )
-    except (FileNotFoundError, OSError, RuntimeError, json.JSONDecodeError) as exc:
-        print(f"agent-preflight error: {exc}", file=sys.stderr)
+    graph = ProjectSymbolGraph.build(targets, root_dir=base_dir)
+    all_findings: list[Finding] = []
+    suppressed_total = 0
+    errors: list[str] = []
+
+    for tgt in targets:
+        try:
+            raw_src = tgt.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"{tgt.as_posix()}: {exc}")
+            continue
+
+        file_label = tgt.as_posix()
+        ext = tgt.suffix.lower()
+        file_findings: list[Finding] = []
+        file_suppressed = 0
+        str_vars, num_vars, callee_sums = graph.resolve_for_file(tgt)
+
+        if ext in _PY_EXTS:
+            file_findings, file_suppressed = scan_python_source(
+                raw_src,
+                file_label,
+                initial_str_vars=str_vars,
+                initial_num_vars=num_vars,
+                callee_summaries=callee_sums,
+                extra_retirements=custom_retirements,
+            )
+        elif ext in _JS_EXTS:
+            file_findings, file_suppressed = scan_clike_source(
+                raw_src, file_label, lang="js", initial_str_vars=str_vars, initial_num_vars=num_vars, extra_retirements=custom_retirements
+            )
+        elif ext in _GO_EXTS:
+            file_findings, file_suppressed = scan_clike_source(
+                raw_src, file_label, lang="go", initial_str_vars=str_vars, initial_num_vars=num_vars, extra_retirements=custom_retirements
+            )
+        elif ext in _RS_EXTS:
+            file_findings, file_suppressed = scan_clike_source(
+                raw_src, file_label, lang="rs", initial_str_vars=str_vars, initial_num_vars=num_vars, extra_retirements=custom_retirements
+            )
+        elif is_manifest_target(tgt):
+            file_findings = scan_manifest_source(raw_src, file_label)
+
+        suppressed_total += file_suppressed
+        for item in file_findings:
+            if item.rule_id in disabled:
+                continue
+            if hunk_filter is not None:
+                try:
+                    rel_p = tgt.resolve().relative_to(base_dir.resolve()).as_posix()
+                except ValueError:
+                    rel_p = file_label
+                changed_lines = hunk_filter.get(rel_p, set())
+                if not any(ln in changed_lines for ln in range(item.line, item.resolved_end_line + 1)):
+                    continue
+            fp = _compute_finding_hash(item, base_dir)
+            all_findings.append(
+                Finding(
+                    rule_id=item.rule_id,
+                    severity=item.severity,
+                    category=item.category,
+                    message=item.message,
+                    file_path=item.file_path,
+                    line=item.line,
+                    column=item.column,
+                    end_line=item.end_line,
+                    snippet=item.snippet,
+                    remediation=item.remediation,
+                    cwe_id=item.cwe_id,
+                    confidence=item.confidence,
+                    taint_hops=item.taint_hops,
+                    fingerprint=fp,
+                )
+            )
+
+    baseline_path = opts.baseline or str(cfg.get("baseline", "") or "")
+    if opts.write_baseline:
+        out_base = Path(opts.write_baseline)
+        payload = {
+            "version": TOOL_VERSION,
+            "fingerprints": sorted({item.fingerprint for item in all_findings}),
+        }
+        out_base.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    if baseline_path and not opts.write_baseline:
+        bp = Path(baseline_path)
+        if not bp.is_file():
+            bp = base_dir / baseline_path
+        if bp.is_file():
+            try:
+                loaded_b = json.loads(bp.read_text(encoding="utf-8"))
+                known_fps = set(loaded_b.get("fingerprints", [])) if isinstance(loaded_b, dict) else set()
+                kept: list[Finding] = []
+                for item in all_findings:
+                    if item.fingerprint in known_fps:
+                        suppressed_total += 1
+                    else:
+                        kept.append(item)
+                all_findings = kept
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"agent-preflight error: invalid baseline '{baseline_path}': {exc}", file=sys.stderr)
+                return 2
+
+    all_findings.sort(key=lambda f: (f.file_path, f.line, f.rule_id, f.column))
+    report = ScanReport(
+        findings=all_findings,
+        files_scanned=len(targets),
+        suppressed_count=suppressed_total,
+        errors=errors,
+    )
+
+    if opts.sarif_out:
+        sarif_doc = build_sarif_report(report, repo_root=base_dir)
+        Path(opts.sarif_out).write_text(sarif_to_json(sarif_doc), encoding="utf-8")
+
+    if opts.github_output:
+        _write_github_output(opts.github_output, report)
+
+    output_str = ""
+    if opts.format == "text":
+        output_str = _format_text(report, base_dir)
+    elif opts.format == "json":
+        output_str = json.dumps({
+            "version": TOOL_VERSION,
+            "files_scanned": report.files_scanned,
+            "error_count": report.error_count,
+            "warning_count": report.warning_count,
+            "note_count": report.note_count,
+            "suppressed_count": report.suppressed_count,
+            "findings": [item.to_dict() for item in report.findings],
+        }, indent=2) + "\n"
+    elif opts.format == "sarif":
+        output_str = sarif_to_json(build_sarif_report(report, repo_root=base_dir))
+    elif opts.format == "github":
+        output_str = format_github_annotations(report, repo_root=base_dir)
+    elif opts.format == "codex-csv":
+        output_str = build_codex_csv(report, repo_root=base_dir)
+        if opts.verify_codex_schema:
+            schema_errs = validate_codex_csv(output_str)
+            if schema_errs:
+                for err_msg in schema_errs:
+                    print(f"codex-csv schema error: {err_msg}", file=sys.stderr)
+                return 2
+    elif opts.format == "codex-json":
+        codex_doc = build_codex_findings_json(report, repo_root=base_dir)
+        if opts.verify_codex_schema:
+            schema_errs = validate_codex_findings_json(codex_doc)
+            if schema_errs:
+                for err_msg in schema_errs:
+                    print(f"codex-json schema error: {err_msg}", file=sys.stderr)
+                return 2
+        output_str = json.dumps(codex_doc, indent=2) + "\n"
+    elif opts.format == "markdown-pr":
+        output_str = format_markdown_pr(report, repo_root=base_dir)
+
+    sys.stdout.write(output_str)
+    if opts.verify_codex_schema and opts.format not in ("codex-csv", "codex-json"):
+        csv_errs = validate_codex_csv(build_codex_csv(report, repo_root=base_dir))
+        json_errs = validate_codex_findings_json(build_codex_findings_json(report, repo_root=base_dir))
+        all_schema_errs = csv_errs + json_errs
+        if all_schema_errs:
+            for err_msg in all_schema_errs:
+                print(f"codex schema error: {err_msg}", file=sys.stderr)
+            return 2
+
+    if errors:
+        for err_msg in errors:
+            print(f"agent-preflight error: {err_msg}", file=sys.stderr)
         return 2
-
-    if (wb := str(args.write_baseline)):
-        _write_baseline(wb, report)
-
-    rendered = format_report(report, str(args.format))
-    if (out_file := str(args.output)):
-        out_path = Path(out_file)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with out_path.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(rendered)
-    else:
-        sys.stdout.write(rendered)
-
-    if (sarif_out := str(args.sarif_out)):
-        sarif_path = Path(sarif_out)
-        sarif_path.parent.mkdir(parents=True, exist_ok=True)
-        with sarif_path.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(sarif_to_json(report))
-
-    if (gh_output := str(args.github_output)):
-        gh_out = Path(gh_output)
-        gh_out.parent.mkdir(parents=True, exist_ok=True)
-        with gh_out.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(f"findings-count={report.total_count}\n")
-            fh.write(f"errors-count={report.error_count}\n")
-            fh.write(f"warnings-count={report.warning_count}\n")
-            fh.write(f"files-scanned={report.files_scanned}\n")
-            if sarif_out:
-                fh.write(f"sarif-file={sarif_out}\n")
-
-    return 1 if report.should_fail(fail_on_val) else 0
+    return 1 if report.has_failures(fail_on) else 0
 
 
 if __name__ == "__main__":

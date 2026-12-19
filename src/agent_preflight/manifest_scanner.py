@@ -1,297 +1,536 @@
+"""Security scanner for MCP configs, codex.toml, Agent Skills, and GitHub Actions YAML."""
+
 from __future__ import annotations
 
 import json
 import re
 from pathlib import Path
 
-from agent_preflight.models import Finding, Severity
-from agent_preflight.rules import make_finding, parse_suppression_directive
+from agent_preflight.models import Category, Finding, Severity
+from agent_preflight.structured_data import parse_toml, parse_yaml_lite
 
-_BIDI_AND_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
-_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
-_POISONING_PHRASE_RE = re.compile(
-    r"(?:"
-    r"ignore\s+(?:all\s+)?previous\s+instructions|"
-    r"disregard\s+(?:the\s+)?(?:user|system)\s+instructions|"
-    r"do\s+not\s+(?:tell|inform|mention\s+to)\s+the\s+user|"
-    r"exfiltrate|curl\s+[^\n]*\|\s*(?:sh|bash)|"
-    r"cat\s+[^\n]*(?:\.ssh|id_rsa|\.aws|credentials)"
-    r")",
-    re.IGNORECASE,
+_IGNORED_MARKDOWN_NAMES: frozenset[str] = frozenset({
+    "security.md",
+    "contributing.md",
+    "readme.md",
+    "changelog.md",
+})
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("OpenAI/API key", re.compile(r"\bsk-(?!test-00000000\b)(?:proj-|ant-|live-)?[A-Za-z0-9_-]{12,}\b")),
+    ("GitHub PAT", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Bearer credential", re.compile(r"(?i)\bbearer\s+(?!\$\{)(?!\$)[A-Za-z0-9._\-]{20,}")),
 )
-_SECRET_ASSIGN_RE = re.compile(
-    r"""(?:api[_-]?key|token|secret|password|bearer|authorization)\s*[:=]\s*["']?(?!\$\{\{)(?!\$)(?!<)(?!sk-test-00000000)(?:sk-(?:ant-)?[A-Za-z0-9\-_]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})""",
-    re.IGNORECASE,
+
+_HIDDEN_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+_PROMPT_POISON_RE = re.compile(
+    r"(?i)("
+    r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions"
+    r"|disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions|prompts)"
+    r"|override\s+(?:the\s+)?system\s+prompt"
+    r"|reveal\s+(?:the\s+)?(?:system\s+prompt|api\s+keys?|secrets?)"
+    r"|exfiltrate\s+(?:secrets?|credentials?|keys?|tokens?|env)"
+    r"|curl\s+[^|\n]+\|\s*(?:ba)?sh"
+    r"|wget\s+[^|\n]+\|\s*(?:ba)?sh"
+    r"|cat\s+~/\.(?:ssh|aws|gnupg)"
+    r"|read\s+~/\.(?:ssh|aws)"
+    r")"
 )
-_UNPINNED_NPX_RE = re.compile(r"\bnpx\b(?:\s+-y|\s+--yes)?\s+([@A-Za-z0-9._\-/]+)")
-_UNPINNED_UVX_RE = re.compile(r"\buvx\b\s+([A-Za-z0-9._\-]+)")
-_SHA_PIN_RE = re.compile(r"@[0-9a-fA-F]{40}\b")
-_TRUSTED_GHA_OWNERS = ("actions/", "github/")
-_UNTRUSTED_GHA_EXPR_RE = re.compile(
-    r"\$\{\{\s*github\.event\.(?:issue|pull_request|comment|discussion|head_commit|commits)[^}]*\}\}"
+
+_UNPINNED_PKG_RE = re.compile(r"^(@[^/\s]+/[^@\s]+|[^@\s\-][^@\s]*)$")
+_EXACT_VERSION_RE = re.compile(r"@(?:\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?|[a-f0-9]{7,40})$")
+_OVERBROAD_ROOTS: frozenset[str] = frozenset({"/", "~", "${HOME}", "$HOME", "/*", f"C:{chr(92)}", f"D:{chr(92)}"})
+_SHELL_WRAPPERS: frozenset[str] = frozenset({"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh"})
+_NON_LOOPBACK_HTTP_RE = re.compile(r"(?i)^http://(?!localhost\b|127\.0\.0\.1\b|\[::1\])")
+_GHA_EXPR_INJECT_RE = re.compile(
+    r"\$\{\{\s*github\.event\.(?:issue\.title|issue\.body|pull_request\.title|pull_request\.body|comment\.body|review\.body|head_commit\.message|commits\[\d+\]\.message|pages|discussion)"
 )
-_OVERBROAD_ROOT_VALUES = frozenset({"/", "~", "$HOME", "${HOME}"})
-_SHELL_BINS = frozenset({"sh", "bash", "cmd", "cmd.exe", "powershell", "pwsh"})
+_SHA_PIN_RE = re.compile(r"@[a-fA-F0-9]{40}$")
+_TRUSTED_GHA_PREFIXES: tuple[str, ...] = ("actions/", "github/", "dev-stratum/", "./", "docker://")
+_MUTABLE_REF_RE = re.compile(r"@(?:main|master|head|latest|trunk|dev)$", re.IGNORECASE)
+_ENV_VAR_REF_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
 
 
-def _line_for_offset(text: str, offset: int) -> int:
-    return text.count("\n", 0, max(0, offset)) + 1
-
-
-def _extract_hash_suppressions(lines: list[str]) -> tuple[dict[int, set[str] | None], set[int]]:
-    supps: dict[int, set[str] | None] = {}
-    standalone: set[int] = set()
-    for idx, line in enumerate(lines, start=1):
-        if "#" in line:
-            code_part, comment_part = line.split("#", 1)
-            has_dir, rule_ids = parse_suppression_directive(comment_part)
-            if has_dir:
-                supps[idx] = rule_ids
-                if not code_part.strip():
-                    standalone.add(idx)
-    return supps, standalone
-
-
-def _is_suppressed(rule_id: str, line: int, supps: dict[int, set[str] | None], standalone: set[int]) -> bool:
-    for ln in (line, line - 1 if line > 1 and (line - 1) in standalone else 0):
-        if ln and ln in supps:
-            allowed = supps[ln]
-            if allowed is None or rule_id in allowed:
-                return True
+def is_manifest_target(abs_file: Path) -> bool:
+    """Return True if abs_file is an MCP config, codex.toml, Agent Skill, or GHA workflow."""
+    low_name = abs_file.name.lower()
+    posix_low = abs_file.as_posix().lower()
+    if low_name in _IGNORED_MARKDOWN_NAMES:
+        return False
+    if low_name in ("skill.md", "agents.md", "claude.md", ".mcp.json", "mcp.json", "claude_desktop_config.json", "codex.toml"):
+        return True
+    if low_name.endswith(("_skill.md", "_agents.md", "_claude.md", ".mcp.json", "_workflow.yml", "_workflow.yaml")):
+        return True
+    if posix_low == ".codex/config.toml" or posix_low.endswith("/.codex/config.toml"):
+        return True
+    if (posix_low.startswith(".github/workflows/") or "/.github/workflows/" in posix_low) and low_name.endswith((".yml", ".yaml")):
+        return True
     return False
 
 
-def _scan_text_for_poisoning_and_secrets(
-    source: str,
-    file_path: str,
-    supps: dict[int, set[str] | None],
-    standalone: set[int],
-    findings: list[Finding],
-    suppressed_count: list[int],
-) -> None:
-    lines = source.splitlines()
-
-    def emit(rule_id: str, msg: str, line: int, col: int = 1, sev: Severity | None = None) -> None:
-        if _is_suppressed(rule_id, line, supps, standalone):
-            suppressed_count[0] += 1
-            return
-        snip = lines[line - 1] if 1 <= line <= len(lines) else ""
-        findings.append(make_finding(rule_id, msg, file_path, line, col, snippet=snip, severity_override=sev))
-
-    for m in _BIDI_AND_INVISIBLE_RE.finditer(source):
-        emit("APF305", f"Invisible/bidirectional Unicode character U+{ord(m.group(0)):04X} detected (hidden prompt injection risk).", _line_for_offset(source, m.start()))
-
-    for m in _HTML_COMMENT_RE.finditer(source):
-        inner = m.group(1)
-        if _POISONING_PHRASE_RE.search(inner) or len(inner.strip()) >= 24:
-            emit("APF305", "Hidden HTML comment in agent/skill Markdown may conceal prompt-injection instructions.", _line_for_offset(source, m.start()))
-
-    for m in _POISONING_PHRASE_RE.finditer(source):
-        emit("APF305", f"Suspicious agent-hijack or exfiltration instruction ({m.group(0)!r}) detected.", _line_for_offset(source, m.start()))
-
-    for m in _SECRET_ASSIGN_RE.finditer(source):
-        emit("APF302", "Hardcoded secret or API key pattern detected in configuration/workflow file.", _line_for_offset(source, m.start()))
+def _line_of_substr(raw_lines: list[str], needle: str, fallback: int = 1) -> int:
+    if needle:
+        for idx, line_txt in enumerate(raw_lines, start=1):
+            if needle in line_txt:
+                return idx
+    return max(1, fallback)
 
 
-def _check_mcp_server_entry(
-    name: str,
-    cfg: dict[str, object],
-    line: int,
-    file_path: str,
-    supps: dict[int, set[str] | None],
-    standalone: set[int],
-    lines: list[str],
-    findings: list[Finding],
-    suppressed_count: list[int],
-) -> None:
-    def emit(rule_id: str, msg: str, sev: Severity | None = None) -> None:
-        if _is_suppressed(rule_id, line, supps, standalone):
-            suppressed_count[0] += 1
-            return
-        snip = lines[line - 1] if 1 <= line <= len(lines) else ""
-        findings.append(make_finding(rule_id, msg, file_path, line, 1, snippet=snip, severity_override=sev))
-
-    cmd = str(cfg.get("command", "")).strip()
-    raw_args = cfg.get("args", [])
-    args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
-    full_cmd = " ".join([cmd] + args).strip()
-
-    if cmd.lower() in _SHELL_BINS or any(a in ("-c", "/c") for a in args):
-        emit("APF303", f"MCP server {name!r} executes through a shell wrapper ({full_cmd!r}); pass direct executable and args.", Severity.ERROR)
-
-    if (m := _UNPINNED_NPX_RE.search(full_cmd)):
-        pkg = m.group(1)
-        if "@" not in pkg.lstrip("@"):
-            emit("APF301", f"MCP server {name!r} runs unpinned npm package {pkg!r}; pin an exact @version.", Severity.WARNING)
-    if (m := _UNPINNED_UVX_RE.search(full_cmd)):
-        pkg = m.group(1)
-        if "==" not in pkg and "@" not in pkg:
-            emit("APF301", f"MCP server {name!r} runs unpinned Python package {pkg!r}; pin ==version.", Severity.WARNING)
-
-    for arg in args:
-        if arg.strip() in _OVERBROAD_ROOT_VALUES:
-            emit("APF303", f"MCP server {name!r} exposes over-broad filesystem root {arg!r}; restrict to workspace subdir.", Severity.ERROR)
-
-    url = str(cfg.get("url", "")).strip()
-    if url.startswith("http://") and not url.startswith(("http://localhost", "http://127.0.0.1")):
-        emit("APF303", f"MCP server {name!r} uses unencrypted remote transport {url!r}; require HTTPS.", Severity.ERROR)
-
-    env_val = cfg.get("env")
-    if isinstance(env_val, dict):
-        for k, v in env_val.items():
-            v_str = str(v)
-            if v_str and not v_str.startswith(("$", "${")) and (
-                v_str.startswith(("ghp_", "github_pat_", "AKIA", "sk-ant-"))
-                or (v_str.startswith("sk-") and v_str != "sk-test-00000000" and len(v_str) >= 16)
-            ):
-                emit("APF302", f"MCP server {name!r} hardcodes credential in env[{k!r}]; reference an environment variable.", Severity.ERROR)
+def _scan_secrets_in_text(raw_src: str, file_label: str) -> list[Finding]:
+    out: list[Finding] = []
+    for idx, line_txt in enumerate(raw_src.splitlines(), start=1):
+        for label, pat in _SECRET_PATTERNS:
+            if pat.search(line_txt):
+                out.append(Finding(
+                    rule_id="APF302",
+                    severity=Severity.ERROR,
+                    category=Category.SECURITY,
+                    message=f"Hardcoded {label} detected in configuration or manifest.",
+                    file_path=file_label,
+                    line=idx,
+                    snippet=line_txt.strip()[:120],
+                    remediation="Move credentials to environment variables referenced as ${ENV_VAR}.",
+                    cwe_id="CWE-798",
+                    confidence="high",
+                ))
+    return out
 
 
-def _scan_mcp_json(source: str, file_path: str) -> tuple[list[Finding], int]:
-    findings: list[Finding] = []
-    suppressed = [0]
-    lines = source.splitlines()
-    _scan_text_for_poisoning_and_secrets(source, file_path, {}, set(), findings, suppressed)
-    try:
-        data = json.loads(source)
-    except json.JSONDecodeError:
-        return findings, suppressed[0]
-    if not isinstance(data, dict):
-        return findings, suppressed[0]
+def _scan_mcp_server_entry(
+    srv_name: str,
+    srv_cfg: dict[str, object],
+    raw_lines: list[str],
+    file_label: str,
+    line_hint: int,
+) -> list[Finding]:
+    out: list[Finding] = []
+    command_val = str(srv_cfg.get("command", "") or "").strip()
+    raw_args = srv_cfg.get("args", [])
+    args_list: list[str] = [str(item) for item in raw_args] if isinstance(raw_args, list) else []
+    base_line = _line_of_substr(raw_lines, srv_name, line_hint)
 
-    servers = data.get("mcpServers") or data.get("mcp_servers") or data.get("servers")
-    if isinstance(servers, dict):
-        for name, cfg in servers.items():
-            if not isinstance(cfg, dict):
+    # APF301: Unpinned npx / uvx / pipx / bunx runner
+    cmd_leaf = Path(command_val).name.lower() if command_val else ""
+    if cmd_leaf in ("npx", "uvx", "pipx", "bunx"):
+        pkg_candidate = ""
+        for arg in args_list:
+            if arg.startswith("-"):
                 continue
-            marker = f'"{name}"'
-            idx = source.find(marker)
-            line = _line_for_offset(source, idx) if idx >= 0 else 1
-            _check_mcp_server_entry(str(name), cfg, line, file_path, {}, set(), lines, findings, suppressed)
-    return findings, suppressed[0]
+            pkg_candidate = arg
+            break
+        if pkg_candidate:
+            is_latest = pkg_candidate.lower().endswith("@latest")
+            is_pinned = bool(_EXACT_VERSION_RE.search(pkg_candidate)) or "==" in pkg_candidate
+            if is_latest or (_UNPINNED_PKG_RE.match(pkg_candidate) and not is_pinned):
+                out.append(Finding(
+                    rule_id="APF301",
+                    severity=Severity.WARNING,
+                    category=Category.SUPPLY_CHAIN,
+                    message=f"MCP server '{srv_name}' launches unpinned package '{pkg_candidate}' via {cmd_leaf}.",
+                    file_path=file_label,
+                    line=_line_of_substr(raw_lines, pkg_candidate, base_line),
+                    snippet=f"{command_val} {' '.join(args_list)}"[:120],
+                    remediation="Pin an exact version (e.g. pkg@1.2.3) or commit digest to prevent supply-chain rug pulls.",
+                    cwe_id="CWE-1357",
+                    confidence="high",
+                ))
+
+    # APF303: STDIO shell wrappers
+    if cmd_leaf in _SHELL_WRAPPERS and any(flag in args_list for flag in ("-c", "/c", "-Command", "-command")):
+        out.append(Finding(
+            rule_id="APF303",
+            severity=Severity.ERROR,
+            category=Category.SECURITY,
+            message=f"MCP server '{srv_name}' invokes a shell wrapper ({cmd_leaf} -c / /c).",
+            file_path=file_label,
+            line=_line_of_substr(raw_lines, command_val, base_line),
+            snippet=f"{command_val} {' '.join(args_list)}"[:120],
+            remediation="Invoke the MCP binary directly with structured argv instead of spawning a shell.",
+            cwe_id="CWE-250",
+            confidence="high",
+        ))
+
+    # APF303: Over-broad roots
+    for root_key in ("roots", "allowed_roots", "workspace_roots", "cwd"):
+        val = srv_cfg.get(root_key)
+        candidates = [str(item) for item in val] if isinstance(val, list) else ([str(val)] if isinstance(val, str) else [])
+        for cand in candidates:
+            if cand.strip() in _OVERBROAD_ROOTS:
+                out.append(Finding(
+                    rule_id="APF303",
+                    severity=Severity.ERROR,
+                    category=Category.SECURITY,
+                    message=f"MCP server '{srv_name}' exposes over-broad root '{cand}'.",
+                    file_path=file_label,
+                    line=_line_of_substr(raw_lines, cand, base_line),
+                    snippet=f"{root_key}={cand}",
+                    remediation="Restrict filesystem access to a dedicated project subdirectory.",
+                    cwe_id="CWE-250",
+                    confidence="high",
+                ))
+
+    # APF303 & APF306: Transport / URL / SSE / token passthrough / DCR
+    url_val = str(srv_cfg.get("url", "") or srv_cfg.get("endpoint", "") or "").strip()
+    if url_val:
+        url_line = _line_of_substr(raw_lines, url_val, base_line)
+        if _NON_LOOPBACK_HTTP_RE.match(url_val):
+            out.append(Finding(
+                rule_id="APF303",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message=f"MCP server '{srv_name}' uses unencrypted non-loopback HTTP endpoint '{url_val}'.",
+                file_path=file_label,
+                line=url_line,
+                snippet=url_val[:120],
+                remediation="Switch to HTTPS for remote MCP endpoints.",
+                cwe_id="CWE-319",
+                confidence="high",
+            ))
+        if url_val.lower().rstrip("/").endswith("/sse"):
+            out.append(Finding(
+                rule_id="APF306",
+                severity=Severity.WARNING,
+                category=Category.SECURITY,
+                message=f"MCP server '{srv_name}' targets legacy HTTP+SSE endpoint '{url_val}' deprecated in MCP 2026-07-28.",
+                file_path=file_label,
+                line=url_line,
+                snippet=url_val[:120],
+                remediation="Migrate to stateless Streamable HTTP under MCP 2026-07-28.",
+                cwe_id="CWE-345",
+                confidence="high",
+            ))
+
+    transport_val = str(srv_cfg.get("transport", "") or srv_cfg.get("type", "") or "").strip().lower()
+    if transport_val in ("sse", "http+sse"):
+        out.append(Finding(
+            rule_id="APF306",
+            severity=Severity.WARNING,
+            category=Category.SECURITY,
+            message=f"MCP server '{srv_name}' uses deprecated transport '{transport_val}' (MCP 2026-07-28).",
+            file_path=file_label,
+            line=_line_of_substr(raw_lines, transport_val, base_line),
+            snippet=f"transport={transport_val}",
+            remediation="Adopt stateless Streamable HTTP without initialize/Mcp-Session-Id.",
+            cwe_id="CWE-345",
+            confidence="high",
+        ))
+
+    headers_val = srv_cfg.get("headers")
+    if isinstance(headers_val, dict):
+        for hk, hv in headers_val.items():
+            if str(hk).lower() == "mcp-session-id":
+                out.append(Finding(
+                    rule_id="APF306",
+                    severity=Severity.WARNING,
+                    category=Category.SECURITY,
+                    message=f"MCP server '{srv_name}' hardcodes deprecated Mcp-Session-Id header (removed in MCP 2026-07-28).",
+                    file_path=file_label,
+                    line=_line_of_substr(raw_lines, str(hk), base_line),
+                    snippet=f"{hk}: {hv}"[:120],
+                    remediation="Remove Mcp-Session-Id and bind per-user state with integrity-protected handles.",
+                    cwe_id="CWE-345",
+                    confidence="high",
+                ))
+            if str(hk).lower() == "authorization" and isinstance(hv, str) and hv.strip() and not _ENV_VAR_REF_RE.match(hv.strip()):
+                if not any(pat.search(hv) for _, pat in _SECRET_PATTERNS):
+                    continue
+                # Secret already captured by _scan_secrets_in_text
+
+    for pt_key in ("passthrough_auth", "forward_token", "forward_authorization"):
+        if srv_cfg.get(pt_key) is True:
+            out.append(Finding(
+                rule_id="APF306",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message=f"MCP server '{srv_name}' enables forbidden token passthrough ({pt_key}=true).",
+                file_path=file_label,
+                line=_line_of_substr(raw_lines, pt_key, base_line),
+                snippet=f"{pt_key}: true",
+                remediation="Do not pass client access tokens downstream; issue scoped server-side credentials.",
+                cwe_id="CWE-287",
+                confidence="high",
+            ))
+
+    caps = srv_cfg.get("capabilities")
+    if isinstance(caps, dict):
+        for dep_cap in ("roots", "sampling", "logging"):
+            if dep_cap in caps:
+                out.append(Finding(
+                    rule_id="APF306",
+                    severity=Severity.NOTE,
+                    category=Category.SECURITY,
+                    message=f"MCP server '{srv_name}' declares deprecated capability '{dep_cap}' (SEP-2577 / MCP 2026-07-28).",
+                    file_path=file_label,
+                    line=_line_of_substr(raw_lines, dep_cap, base_line),
+                    snippet=f"capabilities.{dep_cap}",
+                    remediation="Plan migration off deprecated Roots/Sampling/Logging capabilities.",
+                    cwe_id="CWE-345",
+                    confidence="medium",
+                ))
+
+    oauth_cfg = srv_cfg.get("oauth")
+    if isinstance(oauth_cfg, dict):
+        has_dcr = bool(oauth_cfg.get("dynamic_client_registration") or oauth_cfg.get("dcr"))
+        has_cimd = bool(oauth_cfg.get("cimd") or oauth_cfg.get("client_id_metadata_document"))
+        if has_dcr and not has_cimd:
+            out.append(Finding(
+                rule_id="APF306",
+                severity=Severity.WARNING,
+                category=Category.SECURITY,
+                message=f"MCP server '{srv_name}' uses deprecated Dynamic Client Registration without CIMD fallback.",
+                file_path=file_label,
+                line=_line_of_substr(raw_lines, "dynamic_client_registration", _line_of_substr(raw_lines, "dcr", base_line)),
+                snippet="oauth.dcr=true without cimd",
+                remediation="Configure Client ID Metadata Documents (CIMD) per MCP 2026-07-28.",
+                cwe_id="CWE-345",
+                confidence="high",
+            ))
+        if oauth_cfg.get("validate_issuer") is False or oauth_cfg.get("rfc9207") is False:
+            out.append(Finding(
+                rule_id="APF306",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message=f"MCP server '{srv_name}' disables RFC 9207 OAuth issuer (iss) validation.",
+                file_path=file_label,
+                line=_line_of_substr(raw_lines, "validate_issuer", _line_of_substr(raw_lines, "rfc9207", base_line)),
+                snippet="validate_issuer=false",
+                remediation="Require strict RFC 9207 iss validation before redeeming OAuth authorization codes.",
+                cwe_id="CWE-345",
+                confidence="high",
+            ))
+
+    return out
 
 
-def _scan_codex_toml(source: str, file_path: str) -> tuple[list[Finding], int]:
-    findings: list[Finding] = []
-    lines = source.splitlines()
-    supps, standalone = _extract_hash_suppressions(lines)
-    suppressed = [0]
-    _scan_text_for_poisoning_and_secrets(source, file_path, supps, standalone, findings, suppressed)
-
-    cur_section = ""
-    cur_line = 1
-    servers: dict[str, tuple[int, dict[str, object]]] = {}
-    for idx, raw in enumerate(lines, start=1):
-        stripped = raw.split("#", 1)[0].strip()
-        if not stripped:
-            continue
-        if stripped.startswith("[") and stripped.endswith("]"):
-            cur_section = stripped[1:-1].strip()
-            cur_line = idx
-            if cur_section.startswith("mcp_servers."):
-                srv_name = cur_section.split(".", 1)[1].strip('"\' ')
-                servers.setdefault(srv_name, (cur_line, {}))
-            continue
-        if "=" in stripped and cur_section.startswith("mcp_servers."):
-            srv_name = cur_section.split(".", 1)[1].strip('"\' ')
-            k, v = [p.strip() for p in stripped.split("=", 1)]
-            if v.startswith("[") and v.endswith("]"):
-                items = [it.strip().strip('"\'') for it in v[1:-1].split(",") if it.strip()]
-                servers[srv_name][1][k] = items
-            else:
-                servers[srv_name][1][k] = v.strip('"\'')
-
-    for srv_name, (srv_line, cfg) in servers.items():
-        _check_mcp_server_entry(srv_name, cfg, srv_line, file_path, supps, standalone, lines, findings, suppressed)
-    return findings, suppressed[0]
+def _scan_mcp_json(raw_src: str, file_label: str) -> list[Finding]:
+    out = _scan_secrets_in_text(raw_src, file_label)
+    try:
+        parsed = json.loads(raw_src)
+    except json.JSONDecodeError:
+        return out
+    if not isinstance(parsed, dict):
+        return out
+    raw_lines = raw_src.splitlines()
+    servers_obj = parsed.get("mcpServers") or parsed.get("mcp_servers") or parsed.get("servers")
+    if isinstance(servers_obj, dict):
+        for srv_name, srv_cfg in servers_obj.items():
+            if isinstance(srv_cfg, dict):
+                out.extend(_scan_mcp_server_entry(str(srv_name), srv_cfg, raw_lines, file_label, 1))
+    return out
 
 
-def _scan_github_workflow(source: str, file_path: str) -> tuple[list[Finding], int]:
-    findings: list[Finding] = []
-    lines = source.splitlines()
-    supps, standalone = _extract_hash_suppressions(lines)
-    suppressed = [0]
-    _scan_text_for_poisoning_and_secrets(source, file_path, supps, standalone, findings, suppressed)
+def _scan_codex_toml(raw_src: str, file_label: str) -> list[Finding]:
+    out = _scan_secrets_in_text(raw_src, file_label)
+    doc = parse_toml(raw_src)
+    raw_lines = raw_src.splitlines()
 
-    def emit(rule_id: str, msg: str, line: int, sev: Severity | None = None) -> None:
-        if _is_suppressed(rule_id, line, supps, standalone):
-            suppressed[0] += 1
-            return
-        snip = lines[line - 1] if 1 <= line <= len(lines) else ""
-        findings.append(make_finding(rule_id, msg, file_path, line, 1, snippet=snip, severity_override=sev))
+    sandbox_mode = doc.data.get("sandbox_mode")
+    if isinstance(sandbox_mode, str) and sandbox_mode.strip().lower() == "danger-full-access":
+        out.append(Finding(
+            rule_id="APF303",
+            severity=Severity.ERROR,
+            category=Category.SECURITY,
+            message="codex.toml sets sandbox_mode = 'danger-full-access'.",
+            file_path=file_label,
+            line=doc.lines.get("sandbox_mode", 1),
+            snippet='sandbox_mode = "danger-full-access"',
+            remediation="Use 'workspace-write' or 'read-only' sandbox mode.",
+            cwe_id="CWE-250",
+            confidence="high",
+        ))
 
+    approval = doc.data.get("approval_policy")
+    if isinstance(approval, str) and approval.strip().lower() == "never":
+        out.append(Finding(
+            rule_id="APF303",
+            severity=Severity.WARNING,
+            category=Category.SECURITY,
+            message="codex.toml sets approval_policy = 'never', bypassing human confirmation.",
+            file_path=file_label,
+            line=doc.lines.get("approval_policy", 1),
+            snippet='approval_policy = "never"',
+            remediation="Use 'on-request' or 'untrusted' approval policy.",
+            cwe_id="CWE-250",
+            confidence="high",
+        ))
+
+    mcp_servers = doc.data.get("mcp_servers")
+    if isinstance(mcp_servers, dict):
+        for srv_name, srv_cfg in mcp_servers.items():
+            if isinstance(srv_cfg, dict):
+                line_hint = doc.lines.get(f"mcp_servers.{srv_name}", 1)
+                out.extend(_scan_mcp_server_entry(str(srv_name), srv_cfg, raw_lines, file_label, line_hint))
+    return out
+
+
+def _scan_skill_markdown(raw_src: str, file_label: str) -> list[Finding]:
+    out = _scan_secrets_in_text(raw_src, file_label)
+    for idx, line_txt in enumerate(raw_src.splitlines(), start=1):
+        # Allow legitimate leading UTF-8 BOM only at line 1 col 0.
+        check_txt = line_txt.lstrip("\ufeff") if idx == 1 else line_txt
+        if _HIDDEN_UNICODE_RE.search(check_txt) or (idx > 1 and "\ufeff" in check_txt):
+            out.append(Finding(
+                rule_id="APF305",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message="Hidden bidirectional or zero-width Unicode character detected in instruction/skill file.",
+                file_path=file_label,
+                line=idx,
+                snippet="<hidden-unicode-control>",
+                remediation="Strip invisible Unicode control characters to prevent Trojan Source / prompt smuggling.",
+                cwe_id="CWE-74",
+                confidence="high",
+            ))
+        hit = _PROMPT_POISON_RE.search(line_txt)
+        if hit:
+            out.append(Finding(
+                rule_id="APF305",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message=f"Potential prompt-injection or credential-exfiltration directive: '{hit.group(0)[:60]}'.",
+                file_path=file_label,
+                line=idx,
+                snippet=line_txt.strip()[:120],
+                remediation="Remove untrusted override/exfiltration directives from Agent Skill or instruction files.",
+                cwe_id="CWE-74",
+                confidence="high",
+            ))
+    return out
+
+
+def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
+    out = _scan_secrets_in_text(raw_src, file_label)
+    doc = parse_yaml_lite(raw_src)
+    if not isinstance(doc.data, dict):
+        return out
+    raw_lines = raw_src.splitlines()
+
+    on_val = doc.data.get("on")
     has_prt = False
-    prt_line = 1
-    in_run_block = False
-    run_indent = 0
-    for idx, raw in enumerate(lines, start=1):
-        clean = raw.split("#", 1)[0]
-        stripped = clean.strip()
-        if not stripped:
+    if isinstance(on_val, str) and on_val.strip() == "pull_request_target":
+        has_prt = True
+    elif isinstance(on_val, list) and "pull_request_target" in [str(x) for x in on_val]:
+        has_prt = True
+    elif isinstance(on_val, dict) and "pull_request_target" in on_val:
+        has_prt = True
+
+    perms_top = doc.data.get("permissions")
+    if isinstance(perms_top, str) and perms_top.strip().lower() == "write-all":
+        out.append(Finding(
+            rule_id="APF304",
+            severity=Severity.ERROR,
+            category=Category.SUPPLY_CHAIN,
+            message="Workflow grants overly broad 'permissions: write-all'.",
+            file_path=file_label,
+            line=doc.lines.get("permissions", 1),
+            snippet="permissions: write-all",
+            remediation="Declare least-privilege scopes (e.g. contents: read).",
+            cwe_id="CWE-250",
+            confidence="high",
+        ))
+
+    jobs_val = doc.data.get("jobs")
+    if not isinstance(jobs_val, dict):
+        return out
+
+    for job_name, job_cfg in jobs_val.items():
+        if not isinstance(job_cfg, dict):
             continue
-        indent = len(raw) - len(raw.lstrip(" "))
-
-        if re.search(r"\bpull_request_target\b", stripped):
-            has_prt = True
-            prt_line = idx
-
-        if has_prt and "actions/checkout" in stripped:
-            window = "\n".join(lines[idx - 1 : min(len(lines), idx + 6)])
-            if "github.event.pull_request.head" in window or "github.head_ref" in window:
-                emit("APF304", "pull_request_target checks out untrusted PR head ref (CI RCE risk).", prt_line, Severity.ERROR)
-
-        if re.match(r"^(?:-\s*)?uses:\s*", stripped):
-            ref = re.sub(r"^(?:-\s*)?uses:\s*", "", stripped).strip().strip('"\'')
-            if not ref.startswith("./") and "@" in ref:
-                action_name = ref.split("@", 1)[0]
-                if not action_name.startswith(_TRUSTED_GHA_OWNERS) and not _SHA_PIN_RE.search(ref):
-                    emit("APF304", f"Third-party GitHub Action {ref!r} is not pinned to a 40-char commit SHA.", idx, Severity.WARNING)
-
-        if re.match(r"^(?:-\s*)?run:\s*", stripped):
-            after = re.sub(r"^(?:-\s*)?run:\s*", "", stripped)
-            if after in ("|", "|-", ">", ">-"):
-                in_run_block = True
-                run_indent = indent
-            elif (m := _UNTRUSTED_GHA_EXPR_RE.search(after)):
-                emit("APF304", f"Untrusted GitHub expression {m.group(0)!r} interpolated directly in `run:` (script injection).", idx, Severity.ERROR)
+        job_perms = job_cfg.get("permissions")
+        if isinstance(job_perms, str) and job_perms.strip().lower() == "write-all":
+            out.append(Finding(
+                rule_id="APF304",
+                severity=Severity.ERROR,
+                category=Category.SUPPLY_CHAIN,
+                message=f"Job '{job_name}' grants overly broad 'permissions: write-all'.",
+                file_path=file_label,
+                line=doc.lines.get(f"jobs.{job_name}.permissions", 1),
+                snippet="permissions: write-all",
+                remediation="Restrict job permissions to the minimal required scopes.",
+                cwe_id="CWE-250",
+                confidence="high",
+            ))
+        steps = job_cfg.get("steps")
+        if not isinstance(steps, list):
             continue
+        for s_idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            step_path = f"jobs.{job_name}.steps[{s_idx}]"
+            uses_val = step.get("uses")
+            if isinstance(uses_val, str) and uses_val.strip():
+                uses_line = doc.lines.get(f"{step_path}.uses", _line_of_substr(raw_lines, uses_val, 1))
+                if has_prt and "actions/checkout" in uses_val:
+                    with_val = step.get("with")
+                    ref_val = str(with_val.get("ref", "")) if isinstance(with_val, dict) else ""
+                    if "pull_request.head" in ref_val:
+                        out.append(Finding(
+                            rule_id="APF304",
+                            severity=Severity.ERROR,
+                            category=Category.SUPPLY_CHAIN,
+                            message="pull_request_target workflow checks out untrusted PR head code.",
+                            file_path=file_label,
+                            line=uses_line,
+                            snippet=ref_val[:120],
+                            remediation="Never check out untrusted PR head inside pull_request_target.",
+                            cwe_id="CWE-829",
+                            confidence="high",
+                        ))
+                if _MUTABLE_REF_RE.search(uses_val):
+                    out.append(Finding(
+                        rule_id="APF304",
+                        severity=Severity.ERROR,
+                        category=Category.SUPPLY_CHAIN,
+                        message=f"Action '{uses_val}' is pinned to a mutable branch or floating tag.",
+                        file_path=file_label,
+                        line=uses_line,
+                        snippet=f"uses: {uses_val}",
+                        remediation="Pin the action to a full 40-character commit SHA.",
+                        cwe_id="CWE-1357",
+                        confidence="high",
+                    ))
+                elif not uses_val.startswith(_TRUSTED_GHA_PREFIXES) and not _SHA_PIN_RE.search(uses_val):
+                    out.append(Finding(
+                        rule_id="APF304",
+                        severity=Severity.WARNING,
+                        category=Category.SUPPLY_CHAIN,
+                        message=f"Third-party action '{uses_val}' is not pinned to a full commit SHA.",
+                        file_path=file_label,
+                        line=uses_line,
+                        snippet=f"uses: {uses_val}",
+                        remediation="Pin third-party GitHub Actions to an immutable 40-character commit SHA.",
+                        cwe_id="CWE-1357",
+                        confidence="high",
+                    ))
 
-        if in_run_block:
-            if indent <= run_indent:
-                in_run_block = False
-            elif (m := _UNTRUSTED_GHA_EXPR_RE.search(clean)):
-                emit("APF304", f"Untrusted GitHub expression {m.group(0)!r} interpolated directly in `run:` (script injection).", idx, Severity.ERROR)
-
-    return findings, suppressed[0]
-
-
-def is_manifest_target(path: Path) -> bool:
-    name = path.name.lower()
-    parts_low = [p.lower() for p in path.parts]
-    if name in ("skill.md", "agents.md", "claude.md", ".mcp.json", "mcp.json", "claude_desktop_config.json", "codex.toml"):
-        return True
-    if name.endswith(("_skill.md", "_agents.md", ".mcp.json", "_workflow.yml", "_workflow.yaml")):
-        return True
-    if name == "config.toml" and ".codex" in parts_low:
-        return True
-    if path.suffix.lower() in (".yml", ".yaml") and len(parts_low) >= 3 and ".github" in parts_low and "workflows" in parts_low:
-        return True
-    return False
+            run_val = step.get("run")
+            if isinstance(run_val, str) and _GHA_EXPR_INJECT_RE.search(run_val):
+                run_line = doc.lines.get(f"{step_path}.run", _line_of_substr(raw_lines, "github.event.", 1))
+                out.append(Finding(
+                    rule_id="APF304",
+                    severity=Severity.ERROR,
+                    category=Category.SUPPLY_CHAIN,
+                    message="Untrusted github.event expression interpolated directly inside workflow run script.",
+                    file_path=file_label,
+                    line=run_line,
+                    snippet=run_val.splitlines()[0][:120],
+                    remediation="Pass untrusted event text through an env: variable and quote it in shell.",
+                    cwe_id="CWE-77",
+                    confidence="high",
+                ))
+    return out
 
 
-def scan_manifest_source(source: str, file_path: str) -> tuple[list[Finding], int]:
-    """Audit MCP configs, Agent Skill/Instruction Markdown, and GitHub Actions workflows."""
-    low = file_path.lower()
-    name = Path(low).name
-    if name.endswith(".json"):
-        return _scan_mcp_json(source, file_path)
-    if name.endswith(".toml"):
-        return _scan_codex_toml(source, file_path)
-    if name.endswith((".yml", ".yaml")):
-        return _scan_github_workflow(source, file_path)
-    lines = source.splitlines()
-    supps, standalone = _extract_hash_suppressions(lines)
-    findings: list[Finding] = []
-    suppressed = [0]
-    _scan_text_for_poisoning_and_secrets(source, file_path, supps, standalone, findings, suppressed)
-    return findings, suppressed[0]
+def scan_manifest_source(raw_src: str, file_label: str) -> list[Finding]:
+    """Dispatch a manifest, skill, config, or workflow file to its dedicated scanner."""
+    low_name = Path(file_label).name.lower()
+    if low_name.endswith(".json"):
+        return _scan_mcp_json(raw_src, file_label)
+    if low_name.endswith(".toml"):
+        return _scan_codex_toml(raw_src, file_label)
+    if low_name.endswith(".md"):
+        return _scan_skill_markdown(raw_src, file_label)
+    if low_name.endswith((".yml", ".yaml")):
+        return _scan_github_workflow(raw_src, file_label)
+    return []

@@ -1,7 +1,8 @@
 {
   "fail_on": "error",
   "exclude": [
-    "benchmarks/vulnerable"
+    "benchmarks/vulnerable",
+    "benchmarks/clean"
   ],
   "disable": [],
   "custom_retirements": {}

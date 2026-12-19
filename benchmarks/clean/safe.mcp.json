@@ -1,8 +1,18 @@
 {
   "mcpServers": {
-    "filesystem": {
+    "fs": {
       "command": "npx",
-      "args": ["@org/mcp-fs@1.2.3", "./workspace"]
+      "args": ["-y", "@scope/mcp-fs@1.2.3"],
+      "roots": ["./workspace"],
+      "url": "https://mcp.example.com/rpc",
+      "transport": "streamable-http",
+      "env": {
+        "API_TOKEN": "${API_TOKEN}"
+      },
+      "oauth": {
+        "cimd": true,
+        "validate_issuer": true
+      }
     }
   }
 }

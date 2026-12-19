@@ -1,7 +1,18 @@
 - id: agent-preflight
   name: agent-preflight
-  description: Zero-dependency polyglot security, taint, and AI SDK pre-flight scanner
+  description: Check AI/LLM APIs, MCP 2026-07-28 configs, agent skills, taint flows, and CI workflows.
   entry: agent-preflight
   language: python
-  types_or: [python, ts, tsx, javascript, go, rust, yaml, json, toml, markdown]
+  types_or:
+    - python
+    - ts
+    - tsx
+    - javascript
+    - go
+    - rust
+    - yaml
+    - json
+    - toml
+    - markdown
   pass_filenames: true
+  require_serial: false

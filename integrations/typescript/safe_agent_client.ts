@@ -1,85 +1,98 @@
-/**
- * Compliant GPT-6.2 Responses API + MCP TypeScript client reference.
- * Audited with zero findings by agent-preflight.
- */
-
-export interface AgentTurn {
+export interface ResponseMessage {
   role: "developer" | "user" | "assistant";
   content: string;
 }
 
 export interface ResponsesPayload {
-  model: "gpt-6.2-astra" | "gpt-6.2-sol";
-  reasoning: { effort: "low" | "medium" | "high" };
-  text: { format: { type: "json_object" } };
+  model: string;
+  input: ResponseMessage[];
+  reasoning: { effort: "low" | "medium" | "high" | "xhigh" };
   max_output_tokens: number;
+  text: { format: { type: "json_schema"; name: string; schema: Record<string, unknown> } };
   prompt_cache_options: { ttl: "30m" };
-  max_input_tokens: number;
-  input: AgentTurn[];
+  service_tier: "fast";
 }
 
-export interface McpToolSpec {
-  name: string;
-  description: string;
-  pinnedVersion: string;
+export interface ClaudeMessagePayload {
+  model: string;
+  max_tokens: number;
+  output_config: { format: { type: "json_schema"; schema: Record<string, unknown> } };
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
 }
 
-const BLOCKED_SHELL_METACHARS = /[;&|`$><]/;
-const APPROVED_HOSTS = new Set(["api.example.com"]);
+const DEFAULT_TIMEOUT_MS = 30_000;
 
-export function buildSafePayload(
-  staticSystemPolicy: string,
-  history: readonly AgentTurn[],
-  turnMessage: string,
-): ResponsesPayload {
-  const nextTurns: AgentTurn[] = [...history, { role: "user", content: turnMessage }];
+export function buildGpt63Payload(systemGuide: string, userTask: string): ResponsesPayload {
   return {
-    model: "gpt-6.2-astra",
+    model: "gpt-6.3-astra",
+    input: [
+      { role: "developer", content: systemGuide },
+      { role: "user", content: userTask },
+    ],
     reasoning: { effort: "low" },
-    text: { format: { type: "json_object" } },
-    max_output_tokens: 2048,
+    max_output_tokens: 1024,
+    text: {
+      format: {
+        type: "json_schema",
+        name: "summary_result",
+        schema: {
+          type: "object",
+          properties: { summary: { type: "string" } },
+          required: ["summary"],
+          additionalProperties: false,
+        },
+      },
+    },
     prompt_cache_options: { ttl: "30m" },
-    max_input_tokens: 128_000,
-    input: [{ role: "developer", content: staticSystemPolicy }, ...nextTurns],
+    service_tier: "fast",
   };
 }
 
-export function assertSafeToolCall(
-  toolSpec: McpToolSpec,
-  toolArguments: Readonly<Record<string, string>>,
-): void {
-  if (!toolSpec.pinnedVersion.includes(".")) {
-    throw new Error(`Tool ${toolSpec.name} must pin an immutable version.`);
-  }
-  for (const [argKey, argVal] of Object.entries(toolArguments)) {
-    if (argVal.includes("..")) {
-      throw new Error(`Blocked traversal segment in ${toolSpec.name}.${argKey}`);
-    }
-    if (BLOCKED_SHELL_METACHARS.test(argVal)) {
-      throw new Error(`Blocked shell metacharacters in ${toolSpec.name}.${argKey}`);
-    }
-  }
+export function buildClaude55Payload(userTask: string): ClaudeMessagePayload {
+  return {
+    model: "claude-sonnet-5-5",
+    max_tokens: 1024,
+    output_config: {
+      format: {
+        type: "json_schema",
+        schema: {
+          type: "object",
+          properties: { summary: { type: "string" } },
+          required: ["summary"],
+          additionalProperties: false,
+        },
+      },
+    },
+    messages: [{ role: "user", content: userTask }],
+  };
 }
 
-export async function dispatchTurn(
-  endpointHost: string,
-  apiToken: string,
-  bodyPayload: ResponsesPayload,
+export async function postJsonWithTimeout(
+  endpoint: URL,
+  bodyData: unknown,
+  authHeaderValue: string,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<unknown> {
-  if (!APPROVED_HOSTS.has(endpointHost)) {
-    throw new Error(`Blocked unapproved endpoint host: ${endpointHost}`);
+  if (endpoint.protocol !== "https:") {
+    throw new Error("Only HTTPS endpoints are permitted.");
   }
-  const res = await fetch(`https://${endpointHost}/v1/responses`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiToken}`,
-    },
-    body: JSON.stringify(bodyPayload),
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) {
-    throw new Error(`Upstream API returned status ${res.status}`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(endpoint.toString(), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: authHeaderValue,
+      },
+      body: JSON.stringify(bodyData),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Upstream returned HTTP ${resp.status}`);
+    }
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
   }
-  return res.json();
 }
