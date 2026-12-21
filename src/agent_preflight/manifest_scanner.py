@@ -1,4 +1,4 @@
-"""Security scanner for MCP configs, codex.toml, Agent Skills, and GitHub Actions YAML."""
+"""Security scanner for MCP configs (incl. Cursor/VS Code/Cline/OpenCode), codex.toml, Agent Skills, and GHA YAML."""
 
 from __future__ import annotations
 
@@ -58,11 +58,27 @@ def is_manifest_target(abs_file: Path) -> bool:
     posix_low = abs_file.as_posix().lower()
     if low_name in _IGNORED_MARKDOWN_NAMES:
         return False
-    if low_name in ("skill.md", "agents.md", "claude.md", ".mcp.json", "mcp.json", "claude_desktop_config.json", "codex.toml"):
+    if low_name in (
+        "skill.md",
+        "agents.md",
+        "claude.md",
+        ".mcp.json",
+        "mcp.json",
+        ".mcp.yaml",
+        ".mcp.yml",
+        "mcp.yaml",
+        "mcp.yml",
+        "claude_desktop_config.json",
+        "cline_mcp_settings.json",
+        "opencode.json",
+        "codex.toml",
+    ):
         return True
-    if low_name.endswith(("_skill.md", "_agents.md", "_claude.md", ".mcp.json", "_workflow.yml", "_workflow.yaml")):
+    if low_name.endswith(("_skill.md", "_agents.md", "_claude.md", ".mcp.json", ".mcp.yaml", ".mcp.yml", "_workflow.yml", "_workflow.yaml")):
         return True
-    if posix_low == ".codex/config.toml" or posix_low.endswith("/.codex/config.toml"):
+    if posix_low in (".codex/config.toml", ".cursor/mcp.json", ".vscode/mcp.json") or posix_low.endswith(
+        ("/.codex/config.toml", "/.cursor/mcp.json", "/.vscode/mcp.json")
+    ):
         return True
     if (posix_low.startswith(".github/workflows/") or "/.github/workflows/" in posix_low) and low_name.endswith((".yml", ".yaml")):
         return True
@@ -105,12 +121,18 @@ def _scan_mcp_server_entry(
     line_hint: int,
 ) -> list[Finding]:
     out: list[Finding] = []
-    command_val = str(srv_cfg.get("command", "") or "").strip()
+    raw_cmd = srv_cfg.get("command", "")
+    # OpenCode may pass command as an argv array: ["npx", "-y", "pkg"].
+    if isinstance(raw_cmd, list) and raw_cmd:
+        command_val = str(raw_cmd[0] or "").strip()
+        extra_args = [str(item) for item in raw_cmd[1:]]
+    else:
+        command_val = str(raw_cmd or "").strip()
+        extra_args = []
     raw_args = srv_cfg.get("args", [])
-    args_list: list[str] = [str(item) for item in raw_args] if isinstance(raw_args, list) else []
+    args_list: list[str] = extra_args + ([str(item) for item in raw_args] if isinstance(raw_args, list) else [])
     base_line = _line_of_substr(raw_lines, srv_name, line_hint)
 
-    # APF301: Unpinned npx / uvx / pipx / bunx runner
     cmd_leaf = Path(command_val).name.lower() if command_val else ""
     if cmd_leaf in ("npx", "uvx", "pipx", "bunx"):
         pkg_candidate = ""
@@ -136,7 +158,6 @@ def _scan_mcp_server_entry(
                     confidence="high",
                 ))
 
-    # APF303: STDIO shell wrappers
     if cmd_leaf in _SHELL_WRAPPERS and any(flag in args_list for flag in ("-c", "/c", "-Command", "-command")):
         out.append(Finding(
             rule_id="APF303",
@@ -151,7 +172,6 @@ def _scan_mcp_server_entry(
             confidence="high",
         ))
 
-    # APF303: Over-broad roots
     for root_key in ("roots", "allowed_roots", "workspace_roots", "cwd"):
         val = srv_cfg.get(root_key)
         candidates = [str(item) for item in val] if isinstance(val, list) else ([str(val)] if isinstance(val, str) else [])
@@ -170,7 +190,6 @@ def _scan_mcp_server_entry(
                     confidence="high",
                 ))
 
-    # APF303 & APF306: Transport / URL / SSE / token passthrough / DCR
     url_val = str(srv_cfg.get("url", "") or srv_cfg.get("endpoint", "") or "").strip()
     if url_val:
         url_line = _line_of_substr(raw_lines, url_val, base_line)
@@ -233,9 +252,7 @@ def _scan_mcp_server_entry(
                     confidence="high",
                 ))
             if str(hk).lower() == "authorization" and isinstance(hv, str) and hv.strip() and not _ENV_VAR_REF_RE.match(hv.strip()):
-                if not any(pat.search(hv) for _, pat in _SECRET_PATTERNS):
-                    continue
-                # Secret already captured by _scan_secrets_in_text
+                continue
 
     for pt_key in ("passthrough_auth", "forward_token", "forward_authorization"):
         if srv_cfg.get(pt_key) is True:
@@ -303,6 +320,17 @@ def _scan_mcp_server_entry(
     return out
 
 
+def _scan_mcp_container(parsed: dict[str, object], raw_lines: list[str], file_label: str) -> list[Finding]:
+    out: list[Finding] = []
+    for top_key in ("mcpServers", "mcp_servers", "servers", "mcp"):
+        servers_obj = parsed.get(top_key)
+        if isinstance(servers_obj, dict):
+            for srv_name, srv_cfg in servers_obj.items():
+                if isinstance(srv_cfg, dict):
+                    out.extend(_scan_mcp_server_entry(str(srv_name), srv_cfg, raw_lines, file_label, 1))
+    return out
+
+
 def _scan_mcp_json(raw_src: str, file_label: str) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     try:
@@ -311,12 +339,16 @@ def _scan_mcp_json(raw_src: str, file_label: str) -> list[Finding]:
         return out
     if not isinstance(parsed, dict):
         return out
-    raw_lines = raw_src.splitlines()
-    servers_obj = parsed.get("mcpServers") or parsed.get("mcp_servers") or parsed.get("servers")
-    if isinstance(servers_obj, dict):
-        for srv_name, srv_cfg in servers_obj.items():
-            if isinstance(srv_cfg, dict):
-                out.extend(_scan_mcp_server_entry(str(srv_name), srv_cfg, raw_lines, file_label, 1))
+    out.extend(_scan_mcp_container(parsed, raw_src.splitlines(), file_label))
+    return out
+
+
+def _scan_mcp_yaml(raw_src: str, file_label: str) -> list[Finding]:
+    out = _scan_secrets_in_text(raw_src, file_label)
+    doc = parse_yaml_lite(raw_src)
+    if not isinstance(doc.data, dict):
+        return out
+    out.extend(_scan_mcp_container(doc.data, raw_src.splitlines(), file_label))
     return out
 
 
@@ -367,7 +399,6 @@ def _scan_codex_toml(raw_src: str, file_label: str) -> list[Finding]:
 def _scan_skill_markdown(raw_src: str, file_label: str) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     for idx, line_txt in enumerate(raw_src.splitlines(), start=1):
-        # Allow legitimate leading UTF-8 BOM only at line 1 col 0.
         check_txt = line_txt.lstrip("\ufeff") if idx == 1 else line_txt
         if _HIDDEN_UNICODE_RE.search(check_txt) or (idx > 1 and "\ufeff" in check_txt):
             out.append(Finding(
@@ -531,6 +562,8 @@ def scan_manifest_source(raw_src: str, file_label: str) -> list[Finding]:
         return _scan_codex_toml(raw_src, file_label)
     if low_name.endswith(".md"):
         return _scan_skill_markdown(raw_src, file_label)
+    if low_name.endswith((".mcp.yaml", ".mcp.yml")) or low_name in ("mcp.yaml", "mcp.yml"):
+        return _scan_mcp_yaml(raw_src, file_label)
     if low_name.endswith((".yml", ".yaml")):
         return _scan_github_workflow(raw_src, file_label)
     return []

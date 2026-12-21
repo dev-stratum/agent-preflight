@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Iterable
 
 from agent_preflight.clike_lexer import tokenize_clike
-from agent_preflight.rules import GPT62_PLUS_MODELS, GPT63_MODELS, normalize_model_key
+from agent_preflight.rules import (
+    GPT62_PLUS_MODELS,
+    GPT63_MODELS,
+    SAFE_AUTO_MODEL_MIGRATIONS,
+    normalize_model_key,
+)
 
 
 @dataclass(frozen=True)
@@ -128,7 +133,7 @@ def _file_imports_module(tree: ast.Module, module_name: str) -> bool:
     return False
 
 
-def _transform_python_ast(raw_src: str) -> tuple[str, int]:
+def _transform_python_ast(raw_src: str, allow_model_migrations: bool = False) -> tuple[str, int]:
     try:
         tree = ast.parse(raw_src)
     except SyntaxError:
@@ -145,6 +150,7 @@ def _transform_python_ast(raw_src: str) -> tuple[str, int]:
         model_raw = _extract_model_str(node)
         model_norm = normalize_model_key(model_raw) if model_raw else ""
         is_responses = tail.endswith("responses.create") or tail.endswith("responses.stream")
+        is_chat = tail.endswith("chat.completions.create")
         is_gpt62_plus = model_norm in GPT62_PLUS_MODELS
         is_gpt63 = model_norm in GPT63_MODELS
         is_gpt61_sol = model_norm == "gpt-6.1-sol"
@@ -158,7 +164,15 @@ def _transform_python_ast(raw_src: str) -> tuple[str, int]:
             if kw.arg is not None:
                 kw_map[kw.arg] = kw
 
-        # GPT-6.2/6.3 + Responses migrations
+        if allow_model_migrations and model_raw is not None and (is_responses or is_chat or is_anthropic_call):
+            replacement_model = SAFE_AUTO_MODEL_MIGRATIONS.get(model_raw.strip().lower())
+            if replacement_model is not None and "model" in kw_map:
+                mv = kw_map["model"].value
+                vs = idx.offset(mv.lineno, mv.col_offset)
+                ve = idx.offset(mv.end_lineno or mv.lineno, mv.end_col_offset or mv.col_offset)
+                quote = raw_src[vs] if vs < len(raw_src) and raw_src[vs] in ("'", '"') else '"'
+                edits.append(_SpanEdit(vs, ve, f"{quote}{replacement_model}{quote}", "opt-in model migration"))
+
         if is_responses or is_gpt62_plus:
             if "response_format" in kw_map and "text" not in kw_map:
                 kw = kw_map["response_format"]
@@ -170,7 +184,7 @@ def _transform_python_ast(raw_src: str) -> tuple[str, int]:
                     expr_src = raw_src[val_s:val_e]
                     edits.append(_SpanEdit(k_s, k_e, f'text={{"format": {expr_src}}}', "response_format->text.format"))
 
-            if "max_tokens" in kw_map and "max_output_tokens" not in kw_map and (is_responses or is_gpt62_plus):
+            if "max_tokens" in kw_map and "max_output_tokens" not in kw_map:
                 kw = kw_map["max_tokens"]
                 if kw.lineno is not None and kw.end_lineno is not None and kw.end_col_offset is not None:
                     val_s = idx.offset(kw.value.lineno, kw.value.col_offset)
@@ -186,7 +200,6 @@ def _transform_python_ast(raw_src: str) -> tuple[str, int]:
                     k_e = idx.offset(kw.end_lineno, kw.end_col_offset)
                     edits.append(_SpanEdit(k_s, k_e, 'prompt_cache_options={"ttl": "30m"}', "prompt_cache_retention"))
 
-            # Move uncached top-level instructions into leading developer message when input is a list literal.
             if is_gpt62_plus and "instructions" in kw_map and "input" in kw_map:
                 inst_kw = kw_map["instructions"]
                 inp_kw = kw_map["input"]
@@ -228,7 +241,6 @@ def _transform_python_ast(raw_src: str) -> tuple[str, int]:
                 quote = raw_src[vs] if vs < len(raw_src) and raw_src[vs] in ("'", '"') else '"'
                 edits.append(_SpanEdit(vs, ve, f"{quote}fast{quote}", "ultrafast->fast"))
 
-        # Anthropic migrations
         if is_anthropic_call:
             if "output_format" in kw_map and "output_config" not in kw_map:
                 kw = kw_map["output_format"]
@@ -250,7 +262,7 @@ def _transform_python_ast(raw_src: str) -> tuple[str, int]:
     return _apply_non_overlapping(raw_src, edits)
 
 
-def _transform_clike_tokens(raw_src: str, lang: str) -> tuple[str, int]:
+def _transform_clike_tokens(raw_src: str, lang: str, allow_model_migrations: bool = False) -> tuple[str, int]:
     tokens = tokenize_clike(raw_src, lang=lang)
     edits: list[_SpanEdit] = []
     if lang == "go":
@@ -279,6 +291,13 @@ def _transform_clike_tokens(raw_src: str, lang: str) -> tuple[str, int]:
     has_claude = any(tok.kind == "STR" and tok.str_value.lower().startswith("claude-") for tok in tokens)
 
     for i, tok in enumerate(tokens):
+        if allow_model_migrations and tok.kind == "IDENT" and tok.value == "model":
+            if i + 2 < len(tokens) and tokens[i + 1].value == ":" and tokens[i + 2].kind == "STR":
+                repl_m = SAFE_AUTO_MODEL_MIGRATIONS.get(tokens[i + 2].str_value.strip().lower())
+                if repl_m is not None:
+                    lit = tokens[i + 2]
+                    quote = raw_src[lit.start] if raw_src[lit.start] in ('"', "'", "`") else '"'
+                    edits.append(_SpanEdit(lit.start, lit.end, f"{quote}{repl_m}{quote}", "opt-in model migration"))
         if has_gpt63 and tok.kind == "IDENT" and tok.value == "service_tier":
             if i + 2 < len(tokens) and tokens[i + 1].value == ":" and tokens[i + 2].kind == "STR" and tokens[i + 2].str_value == "ultrafast":
                 lit = tokens[i + 2]
@@ -289,7 +308,6 @@ def _transform_clike_tokens(raw_src: str, lang: str) -> tuple[str, int]:
                 edits.append(_SpanEdit(tok.start, tok.end, "max_output_tokens", "max_tokens->max_output_tokens"))
         if has_claude and tok.kind == "IDENT" and tok.value == "output_format":
             if i + 2 < len(tokens) and tokens[i + 1].value == ":":
-                # Wrap the single balanced expression right after `output_format:`.
                 depth = 0
                 j = i + 2
                 expr_start = tokens[j].start
@@ -312,19 +330,24 @@ def _transform_clike_tokens(raw_src: str, lang: str) -> tuple[str, int]:
     return _apply_non_overlapping(raw_src, edits)
 
 
-def transform_source(raw_src: str, file_label: str) -> tuple[str, int]:
+def transform_source(raw_src: str, file_label: str, *, allow_model_migrations: bool = False) -> tuple[str, int]:
     """Apply safe, span-accurate codemods without rewriting comments or unrelated strings."""
     suffix = Path(file_label).suffix.lower()
     if suffix == ".py":
-        return _transform_python_ast(raw_src)
+        return _transform_python_ast(raw_src, allow_model_migrations=allow_model_migrations)
     if suffix in (".ts", ".tsx", ".js", ".mjs", ".cjs"):
-        return _transform_clike_tokens(raw_src, "js")
+        return _transform_clike_tokens(raw_src, "js", allow_model_migrations=allow_model_migrations)
     if suffix == ".go":
-        return _transform_clike_tokens(raw_src, "go")
+        return _transform_clike_tokens(raw_src, "go", allow_model_migrations=allow_model_migrations)
     return (raw_src, 0)
 
 
-def run_codemods(target_files: Iterable[Path], apply_changes: bool = False) -> list[CodemodPatch]:
+def run_codemods(
+    target_files: Iterable[Path],
+    apply_changes: bool = False,
+    *,
+    allow_model_migrations: bool = False,
+) -> list[CodemodPatch]:
     """Generate diffs (and optionally write updated files in-place) for codemod matches."""
     patches: list[CodemodPatch] = []
     for raw_file in target_files:
@@ -335,7 +358,11 @@ def run_codemods(target_files: Iterable[Path], apply_changes: bool = False) -> l
             continue
         newline_style = "\r\n" if "\r\n" in raw_src else "\n"
         norm_src = raw_src.replace("\r\n", "\n")
-        updated_norm, change_count = transform_source(norm_src, raw_file.as_posix())
+        updated_norm, change_count = transform_source(
+            norm_src,
+            raw_file.as_posix(),
+            allow_model_migrations=allow_model_migrations,
+        )
         if change_count <= 0 or updated_norm == norm_src:
             continue
         final_src = updated_norm.replace("\n", newline_style) if newline_style == "\r\n" else updated_norm

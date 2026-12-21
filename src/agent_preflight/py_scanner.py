@@ -1,4 +1,4 @@
-"""Python AST scanner covering APF001-APF009, APF101-APF104, APF201-APF204, and APF301-APF306."""
+"""Python AST scanner with dict-unpack propagation, early-return narrowing, and cross-file taint."""
 
 from __future__ import annotations
 
@@ -112,8 +112,8 @@ def _parse_suppressions(raw_lines: list[str]) -> dict[int, set[str] | None]:
 
 def _is_suppressed(suppressed: dict[int, set[str] | None], line_no: int, rule_id: str) -> bool:
     for cand in (line_no, line_no - 1):
-        entry = suppressed.get(cand)
         if cand in suppressed:
+            entry = suppressed[cand]
             if entry is None or rule_id in entry:
                 return True
     return False
@@ -153,6 +153,8 @@ def _expr_contains_volatile(node: ast.AST) -> bool:
 
 
 def _is_abstract_or_protocol(func_node: ast.FunctionDef | ast.AsyncFunctionDef, class_stack: list[str]) -> bool:
+    if func_node.name.startswith("__") and func_node.name.endswith("__"):
+        return True
     if any(cls.endswith("Protocol") or cls.endswith("Error") or cls.endswith("Exception") for cls in class_stack):
         return True
     for dec in func_node.decorator_list:
@@ -176,6 +178,10 @@ def _is_stub_body(stmts: list[ast.stmt]) -> bool:
     return False
 
 
+def _body_always_exits(stmts: list[ast.stmt]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise))
+
+
 def _has_loop_bound(loop_node: ast.While) -> bool:
     for sub in ast.walk(loop_node):
         if isinstance(sub, (ast.Break, ast.Return, ast.Raise)):
@@ -189,13 +195,15 @@ def _is_ssrf_guard(test_node: ast.AST, var_name: str) -> bool:
     src = ast.unparse(test_node).lower()
     return (
         var_name.lower() in src
-        and ("https" in src or "allowed_hosts" in src or "allowlist" in src or "scheme" in src)
+        and any(tok in src for tok in ("https", "allowed_hosts", "allowlist", "scheme", "is_safe_url", "validate_url"))
     )
 
 
 def _is_path_guard(test_node: ast.AST, var_name: str) -> bool:
     src = ast.unparse(test_node).lower()
-    return var_name.lower() in src and ("is_relative_to" in src or "relative_to" in src or "startswith" in src)
+    return var_name.lower() in src and any(
+        tok in src for tok in ("is_relative_to", "relative_to", "startswith", "is_safe", "validate_path", "allowed_paths")
+    )
 
 
 def scan_python_source(
@@ -263,20 +271,15 @@ def scan_python_source(
 
     str_env: dict[str, str] = dict(initial_str_vars or {})
     num_env: dict[str, int] = dict(initial_num_vars or {})
+    global_dicts: dict[str, dict[str, ast.AST]] = {}
     summaries: dict[str, FunctionSummary] = dict(callee_summaries or {})
 
     has_anthropic_import = False
     has_claude_agent_sdk = False
-    has_oauth_context = False
-    has_issuer_check = False
-    has_hmac_verify = False
     raw_low = raw_src.lower()
-    if any(tok in raw_low for tok in ("exchange_code", "token_endpoint", "/oauth/token", "authorization_code")):
-        has_oauth_context = True
-    if any(tok in raw_low for tok in ("\"iss\"", "'iss'", "validate_issuer", "expected_issuer", "allowed_issuer")):
-        has_issuer_check = True
-    if any(tok in raw_low for tok in ("hmac.compare_digest", "compare_digest", "verify_state_handle")):
-        has_hmac_verify = True
+    has_oauth_context = any(tok in raw_low for tok in ("exchange_code", "token_endpoint", "/oauth/token", "authorization_code"))
+    has_issuer_check = any(tok in raw_low for tok in ('"iss"', "'iss'", "validate_issuer", "expected_issuer", "allowed_issuer"))
+    has_hmac_verify = any(tok in raw_low for tok in ("hmac.compare_digest", "compare_digest", "verify_state_handle"))
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -291,7 +294,32 @@ def scan_python_source(
             if node.module == "claude_agent_sdk" or node.module.startswith("claude_agent_sdk."):
                 has_claude_agent_sdk = True
 
-    # First pass: collect top-level scalar constants (ignoring rule-table assignments)
+    compare_str_ids: set[int] = set()
+    for _cmp in ast.walk(tree):
+        if isinstance(_cmp, ast.Compare):
+            for _sub in ast.walk(_cmp):
+                if isinstance(_sub, ast.Constant) and isinstance(_sub.value, str):
+                    compare_str_ids.add(id(_sub))
+
+    rule_table_dicts: set[int] = set()
+    rule_table_str_ids: set[int] = set()
+    for _top in tree.body:
+        is_rt = False
+        val_rt: ast.AST | None = None
+        if isinstance(_top, ast.Assign) and any(isinstance(t, ast.Name) and is_rule_table_name(t.id) for t in _top.targets):
+            is_rt = True
+            val_rt = _top.value
+        elif isinstance(_top, ast.AnnAssign) and isinstance(_top.target, ast.Name) and is_rule_table_name(_top.target.id) and _top.value is not None:
+            is_rt = True
+            val_rt = _top.value
+        if is_rt and val_rt is not None:
+            for _sub in ast.walk(val_rt):
+                if isinstance(_sub, ast.Dict):
+                    rule_table_dicts.add(id(_sub))
+                elif isinstance(_sub, ast.Constant) and isinstance(_sub.value, str):
+                    rule_table_str_ids.add(id(_sub))
+
+    # Collect top-level scalar constants and simple dict configs (ignoring rule tables)
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             tname = node.targets[0].id
@@ -301,13 +329,18 @@ def scan_python_source(
                         str_env[tname] = node.value.value
                     elif isinstance(node.value.value, int) and not isinstance(node.value.value, bool):
                         num_env[tname] = node.value.value
+                elif isinstance(node.value, ast.Dict):
+                    global_dicts[tname] = _dict_str_key_map(node.value)
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             tname = node.target.id
-            if not is_rule_table_name(tname) and isinstance(node.value, ast.Constant):
-                if isinstance(node.value.value, str):
-                    str_env[tname] = node.value.value
-                elif isinstance(node.value.value, int) and not isinstance(node.value.value, bool):
-                    num_env[tname] = node.value.value
+            if not is_rule_table_name(tname):
+                if isinstance(node.value, ast.Constant):
+                    if isinstance(node.value.value, str):
+                        str_env[tname] = node.value.value
+                    elif isinstance(node.value.value, int) and not isinstance(node.value.value, bool):
+                        num_env[tname] = node.value.value
+                elif isinstance(node.value, ast.Dict):
+                    global_dicts[tname] = _dict_str_key_map(node.value)
 
     def check_model_id(raw_model: str, line_no: int) -> None:
         hit = match_retired_model(raw_model, extra_retirements=extra_retirements, reference_date=reference_date)
@@ -324,12 +357,31 @@ def scan_python_source(
                 conf="high",
             )
 
-    def check_call(call_node: ast.Call, local_str: dict[str, str], local_num: dict[str, int]) -> None:
+    def check_call(
+        call_node: ast.Call,
+        local_str: dict[str, str],
+        local_num: dict[str, int],
+        local_dicts: dict[str, dict[str, ast.AST]],
+    ) -> None:
         name = _dotted(call_node.func) or ""
-        kw_map = {kw.arg: kw for kw in call_node.keywords if kw.arg is not None}
+        # Merge unpacked `**cfg` dicts first so explicit kwargs override them cleanly.
+        merged_vals: dict[str, ast.AST] = {}
+        merged_lines: dict[str, int] = {}
+        for kw in call_node.keywords:
+            if kw.arg is None and isinstance(kw.value, ast.Name):
+                d_ref = local_dicts.get(kw.value.id)
+                if d_ref is not None:
+                    for dk, dv in d_ref.items():
+                        merged_vals[dk] = dv
+                        merged_lines[dk] = getattr(dv, "lineno", call_node.lineno)
+        for kw in call_node.keywords:
+            if kw.arg is not None:
+                merged_vals[kw.arg] = kw.value
+                merged_lines[kw.arg] = kw.lineno or call_node.lineno
+
         model_val: str | None = None
-        if "model" in kw_map:
-            model_val = _resolve_str(kw_map["model"].value, local_str)
+        if "model" in merged_vals:
+            model_val = _resolve_str(merged_vals["model"], local_str)
             if model_val is not None:
                 check_model_id(model_val, call_node.lineno)
         model_norm = normalize_model_key(model_val) if model_val else ""
@@ -339,47 +391,21 @@ def scan_python_source(
         is_messages = name.endswith("messages.create") or name.endswith("messages.stream")
         is_anthropic_call = (model_val is not None and is_anthropic_model(model_val)) or (has_anthropic_import and is_messages)
 
-        # APF002: chat.completions + tools on Responses-only models (plus gpt-6-luna nuance)
-        if is_chat_completions and ("tools" in kw_map or "functions" in kw_map or "tool_choice" in kw_map):
+        if is_chat_completions and any(k in merged_vals for k in ("tools", "functions", "tool_choice")):
             if model_norm in RESPONSES_ONLY_TOOL_MODELS:
-                emit(
-                    "APF002",
-                    Severity.ERROR,
-                    Category.MIGRATION,
-                    f"Model '{model_val}' does not support tools on chat.completions; use responses.create.",
-                    call_node.lineno,
-                    "Migrate tool-calling requests to client.responses.create.",
-                    conf="high",
-                )
+                emit("APF002", Severity.ERROR, Category.MIGRATION, f"Model '{model_val}' does not support tools on chat.completions; use responses.create.", call_node.lineno, "Migrate tool-calling requests to client.responses.create.", conf="high")
             elif model_norm == GPT6_LUNA_MODEL:
-                eff_val = _resolve_str(kw_map["reasoning_effort"].value, local_str) if "reasoning_effort" in kw_map else None
+                eff_val = _resolve_str(merged_vals["reasoning_effort"], local_str) if "reasoning_effort" in merged_vals else None
                 if eff_val != "none":
-                    emit(
-                        "APF002",
-                        Severity.ERROR,
-                        Category.MIGRATION,
-                        "gpt-6-luna supports tools on chat.completions only when reasoning_effort='none'.",
-                        call_node.lineno,
-                        "Set reasoning_effort='none' or migrate to responses.create.",
-                        conf="high",
-                    )
+                    emit("APF002", Severity.ERROR, Category.MIGRATION, "gpt-6-luna supports tools on chat.completions only when reasoning_effort='none'.", call_node.lineno, "Set reasoning_effort='none' or migrate to responses.create.", conf="high")
 
-        # APF003: reasoning, sampling, service_tier, Claude output_format
         if model_norm in GPT62_PLUS_MODELS:
             for bad_param in GPT62_UNSUPPORTED_PARAMS:
-                if bad_param in kw_map:
-                    emit(
-                        "APF003",
-                        Severity.ERROR,
-                        Category.MIGRATION,
-                        f"Parameter '{bad_param}' is rejected on '{model_val}'.",
-                        kw_map[bad_param].lineno or call_node.lineno,
-                        f"Remove '{bad_param}' when calling '{model_val}'.",
-                        conf="high",
-                    )
+                if bad_param in merged_vals:
+                    emit("APF003", Severity.ERROR, Category.MIGRATION, f"Parameter '{bad_param}' is rejected on '{model_val}'.", merged_lines.get(bad_param, call_node.lineno), f"Remove '{bad_param}' when calling '{model_val}'.", conf="high")
 
-        if "reasoning_effort" in kw_map:
-            eff = _resolve_str(kw_map["reasoning_effort"].value, local_str)
+        if "reasoning_effort" in merged_vals:
+            eff = _resolve_str(merged_vals["reasoning_effort"], local_str)
             if eff == "none" and model_norm in NO_NONE_REASONING_MODELS:
                 emit("APF003", Severity.ERROR, Category.MIGRATION, f"'{model_val}' rejects reasoning_effort='none'.", call_node.lineno, "Use reasoning_effort='low'.", conf="high")
             elif eff == "minimal" and model_norm in NO_MINIMAL_REASONING_MODELS:
@@ -389,8 +415,9 @@ def scan_python_source(
             elif eff == "max" and is_chat_completions and model_norm in GPT63_MODELS:
                 emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra rejects reasoning_effort='max' on chat.completions.", call_node.lineno, "Use 'xhigh' or migrate to responses.create.", conf="high")
 
-        if "reasoning" in kw_map and isinstance(kw_map["reasoning"].value, ast.Dict):
-            rmap = _dict_str_key_map(kw_map["reasoning"].value)
+        reasoning_node = merged_vals.get("reasoning")
+        if isinstance(reasoning_node, ast.Dict):
+            rmap = _dict_str_key_map(reasoning_node)
             if "effort" in rmap:
                 eff = _resolve_str(rmap["effort"], local_str)
                 if eff == "none" and model_norm in NO_NONE_REASONING_MODELS:
@@ -403,9 +430,17 @@ def scan_python_source(
                 mode_val = _resolve_str(rmap["mode"], local_str)
                 if mode_val == "pro":
                     emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra removed reasoning.mode='pro'.", call_node.lineno, "Remove mode='pro' or switch to 'standard'.", conf="high")
+                elif mode_val == "persistent":
+                    has_bounds = any(k in merged_vals for k in ("max_turns", "max_steps", "timeout", "approval_policy"))
+                    if not has_bounds:
+                        emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits max_turns, max_steps, timeout, or approval_policy bounds.", call_node.lineno, "Add explicit turn/time/approval bounds to autonomous persistent sessions.", cwe="CWE-250", conf="medium")
 
-        if "service_tier" in kw_map:
-            tier_val = _resolve_str(kw_map["service_tier"].value, local_str)
+        if "persistent" in merged_vals and isinstance(merged_vals["persistent"], ast.Constant) and merged_vals["persistent"].value is True:
+            if not any(k in merged_vals for k in ("max_turns", "max_steps", "timeout", "approval_policy")):
+                emit("APF008", Severity.WARNING, Category.SECURITY, "Persistent autonomous mode omits max_turns, max_steps, timeout, or approval_policy bounds.", call_node.lineno, "Bound autonomous sessions with explicit step/time limits and approvals.", cwe="CWE-250", conf="medium")
+
+        if "service_tier" in merged_vals:
+            tier_val = _resolve_str(merged_vals["service_tier"], local_str)
             if tier_val == "flex" and model_norm in GPT62_PLUS_MODELS:
                 emit("APF003", Severity.ERROR, Category.MIGRATION, f"'{model_val}' rejects service_tier='flex'.", call_node.lineno, "Remove service_tier='flex'.", conf="high")
             if tier_val == "ultrafast" and model_norm in GPT63_MODELS:
@@ -422,7 +457,6 @@ def scan_python_source(
             if tier_val in ("fast", "priority") and model_norm in EU_RESIDENCY_TIER_MODELS and "eu" in raw_low:
                 emit("APF004", Severity.WARNING, Category.MIGRATION, f"EU data residency deprecates service_tier='{tier_val}' on '{model_val}' (2027-01-11).", call_node.lineno, "Migrate to standard tier or newer residency-supported model.", conf="medium")
 
-        # APF004 & APF006: Responses legacy params + GPT-6.2/6.3 uncached instructions
         if is_responses:
             for legacy_kw, repl_kw in (
                 ("response_format", "text={'format': ...}"),
@@ -430,62 +464,44 @@ def scan_python_source(
                 ("messages", "input"),
                 ("prompt_cache_retention", "prompt_cache_options={'ttl': '30m'}"),
             ):
-                if legacy_kw in kw_map:
-                    emit("APF004", Severity.WARNING, Category.MIGRATION, f"Legacy parameter '{legacy_kw}' used on responses.create; replace with {repl_kw}.", kw_map[legacy_kw].lineno or call_node.lineno, f"Use {repl_kw}.", conf="high")
+                if legacy_kw in merged_vals:
+                    emit("APF004", Severity.WARNING, Category.MIGRATION, f"Legacy parameter '{legacy_kw}' used on responses.create; replace with {repl_kw}.", merged_lines.get(legacy_kw, call_node.lineno), f"Use {repl_kw}.", conf="high")
 
-            if "instructions" in kw_map:
+            if "instructions" in merged_vals:
                 if model_norm in GPT62_PLUS_MODELS:
-                    emit(
-                        "APF006",
-                        Severity.WARNING,
-                        Category.MIGRATION,
-                        f"Top-level 'instructions' is NOT prompt-cached on '{model_val}' (appended after input).",
-                        kw_map["instructions"].lineno or call_node.lineno,
-                        "Move reusable system instructions into the first {'role': 'developer', 'content': ...} item inside input.",
-                        conf="high",
-                    )
-                if _expr_contains_volatile(kw_map["instructions"].value):
-                    emit(
-                        "APF006",
-                        Severity.WARNING,
-                        Category.MIGRATION,
-                        "Volatile timestamp/UUID inside 'instructions' invalidates prompt cache on every call.",
-                        kw_map["instructions"].lineno or call_node.lineno,
-                        "Keep prefix static and append volatile metadata at the end of user input.",
-                        conf="high",
-                    )
+                    emit("APF006", Severity.WARNING, Category.MIGRATION, f"Top-level 'instructions' is NOT prompt-cached on '{model_val}' (appended after input).", merged_lines.get("instructions", call_node.lineno), "Move reusable system instructions into the first {'role': 'developer', 'content': ...} item inside input.", conf="high")
+                if _expr_contains_volatile(merged_vals["instructions"]):
+                    emit("APF006", Severity.WARNING, Category.MIGRATION, "Volatile timestamp/UUID inside 'instructions' invalidates prompt cache on every call.", merged_lines.get("instructions", call_node.lineno), "Keep prefix static and append volatile metadata at the end of user input.", conf="high")
 
-        # APF007: >272K context pricing cliff
         for tok_kw in ("max_input_tokens", "context_window", "max_tokens", "max_output_tokens"):
-            if tok_kw in kw_map:
-                n_val = _resolve_int(kw_map[tok_kw].value, local_num)
+            if tok_kw in merged_vals:
+                n_val = _resolve_int(merged_vals[tok_kw], local_num)
                 if n_val is not None and n_val > CONTEXT_CLIFF_TOKEN_THRESHOLD:
-                    emit("APF007", Severity.WARNING, Category.MIGRATION, f"{tok_kw}={n_val:,} exceeds 272,000-token pricing cliff (2x input / 1.5x output).", kw_map[tok_kw].lineno or call_node.lineno, "Chunk/compact context below 272,000 tokens.", conf="high")
+                    emit("APF007", Severity.WARNING, Category.MIGRATION, f"{tok_kw}={n_val:,} exceeds 272,000-token pricing cliff (2x input / 1.5x output).", merged_lines.get(tok_kw, call_node.lineno), "Chunk/compact context below 272,000 tokens.", conf="high")
 
-        # APF008: OpenAI Agents SDK / codex_tool / SandboxAgent Manifest
         if name.endswith("codex_tool"):
-            if not any(k in kw_map for k in ("sandbox", "sandbox_options", "working_directory", "cwd")):
+            if not any(k in merged_vals for k in ("sandbox", "sandbox_options", "working_directory", "cwd")):
                 emit("APF008", Severity.WARNING, Category.SECURITY, "codex_tool() omits explicit sandbox or working_directory bounds.", call_node.lineno, "Pass workspace-scoped sandbox options to codex_tool.", cwe="CWE-250", conf="medium")
         if name.endswith("SandboxAgent") or name.endswith("Manifest"):
-            if "allow_symlinks" in kw_map and isinstance(kw_map["allow_symlinks"].value, ast.Constant) and kw_map["allow_symlinks"].value.value is True:
+            if "allow_symlinks" in merged_vals and isinstance(merged_vals["allow_symlinks"], ast.Constant) and merged_vals["allow_symlinks"].value is True:
                 emit("APF008", Severity.WARNING, Category.SECURITY, "Sandbox Manifest enables allow_symlinks=True, risking symlink escape.", call_node.lineno, "Keep allow_symlinks=False unless strictly validated.", cwe="CWE-59", conf="high")
             for k_perm in ("network", "filesystem"):
-                if k_perm in kw_map and _resolve_str(kw_map[k_perm].value, local_str) in ("all", "unrestricted", "*"):
+                if k_perm in merged_vals and _resolve_str(merged_vals[k_perm], local_str) in ("all", "unrestricted", "*"):
                     emit("APF008", Severity.ERROR, Category.SECURITY, f"Sandbox Manifest grants unrestricted {k_perm} access.", call_node.lineno, f"Scope {k_perm} permissions to explicit allowlists.", cwe="CWE-250", conf="high")
 
-        # APF003 / APF004 / APF009: Anthropic Messages API & 2026-10-21 breaks & Agent SDK
         if is_anthropic_call:
-            if "output_format" in kw_map:
-                emit("APF003", Severity.ERROR, Category.MIGRATION, "Anthropic 'output_format' is deprecated; migrate to output_config={'format': ...}.", kw_map["output_format"].lineno or call_node.lineno, "Replace output_format with output_config={'format': ...}.", conf="high")
-            if is_messages and "max_tokens" not in kw_map:
+            if "output_format" in merged_vals:
+                emit("APF003", Severity.ERROR, Category.MIGRATION, "Anthropic 'output_format' is deprecated; migrate to output_config={'format': ...}.", merged_lines.get("output_format", call_node.lineno), "Replace output_format with output_config={'format': ...}.", conf="high")
+            if is_messages and "max_tokens" not in merged_vals:
                 emit("APF004", Severity.WARNING, Category.MIGRATION, "Anthropic messages.create() requires explicit max_tokens.", call_node.lineno, "Add max_tokens (e.g. max_tokens=1024).", conf="high")
             for removed_kw in ("temperature", "top_p", "top_k"):
-                if removed_kw in kw_map:
-                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"Anthropic API 2026-10-21 removes '{removed_kw}' (HTTP 400 even at default values).", kw_map[removed_kw].lineno or call_node.lineno, f"Remove '{removed_kw}' from Anthropic messages.create().", conf="high")
-            if model_norm.startswith("claude-opus-4-8") and "speed" in kw_map and _resolve_str(kw_map["speed"].value, local_str) == "fast":
-                emit("APF009", Severity.ERROR, Category.MIGRATION, "claude-opus-4-8 speed='fast' was retired on 2026-11-30.", kw_map["speed"].lineno or call_node.lineno, "Remove speed='fast' or migrate to claude-opus-5-5.", conf="high")
-            if "messages" in kw_map and isinstance(kw_map["messages"].value, ast.List) and kw_map["messages"].value.elts:
-                elts = kw_map["messages"].value.elts
+                if removed_kw in merged_vals:
+                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"Anthropic API 2026-10-21 removes '{removed_kw}' (HTTP 400 even at default values).", merged_lines.get(removed_kw, call_node.lineno), f"Remove '{removed_kw}' from Anthropic messages.create().", conf="high")
+            if model_norm.startswith("claude-opus-4-8") and "speed" in merged_vals and _resolve_str(merged_vals["speed"], local_str) == "fast":
+                emit("APF009", Severity.ERROR, Category.MIGRATION, "claude-opus-4-8 speed='fast' was retired on 2026-11-30.", merged_lines.get("speed", call_node.lineno), "Remove speed='fast' or migrate to claude-opus-5-5.", conf="high")
+            msgs_node = merged_vals.get("messages")
+            if isinstance(msgs_node, ast.List) and msgs_node.elts:
+                elts = msgs_node.elts
                 last_elt = elts[-1]
                 if isinstance(last_elt, ast.Dict):
                     lmap = _dict_str_key_map(last_elt)
@@ -512,23 +528,20 @@ def scan_python_source(
                                     emit("APF009", Severity.ERROR, Category.MIGRATION, "Anthropic API 2026-10-21 rejects non-empty citations on user text blocks.", getattr(blk, "lineno", call_node.lineno), "Remove citations from user text blocks.", conf="high")
 
         if has_claude_agent_sdk or name.endswith("ClaudeAgentOptions"):
-            pm = _resolve_str(kw_map["permission_mode"].value, local_str) if "permission_mode" in kw_map else None
+            pm = _resolve_str(merged_vals["permission_mode"], local_str) if "permission_mode" in merged_vals else None
             if pm == "bypassPermissions":
                 emit("APF009", Severity.ERROR, Category.SECURITY, "Claude Agent SDK permission_mode='bypassPermissions' disables tool approval safeguards.", call_node.lineno, "Use explicit permission rules and PreSkillShellCommand hooks.", cwe="CWE-250", conf="high")
 
-        # APF005: History prefix mutation
         if any(name.endswith(sfx) for sfx in (".pop", ".insert")) and any(name.startswith(pfx) for pfx in ("messages", "history", "input", "conversation")):
             if call_node.args and isinstance(call_node.args[0], ast.Constant) and call_node.args[0].value == 0:
                 emit("APF005", Severity.WARNING, Category.RELIABILITY, f"Prefix mutation '{name}(0, ...)' drops cached GPT-6.2/6.3 reasoning items.", call_node.lineno, "Append messages instead of mutating index 0.", conf="medium")
 
-        # APF101: Missing or None HTTP timeout
         if name in _HTTP_TIMEOUT_CALLS:
-            if "timeout" not in kw_map:
+            if "timeout" not in merged_vals:
                 emit("APF101", Severity.WARNING, Category.RELIABILITY, f"Outbound call '{name}' omits an explicit timeout.", call_node.lineno, "Pass timeout=15.0 (or a bounded float/Timeout object).", cwe="CWE-400", conf="medium")
-            elif isinstance(kw_map["timeout"].value, ast.Constant) and kw_map["timeout"].value.value is None:
+            elif isinstance(merged_vals["timeout"], ast.Constant) and merged_vals["timeout"].value is None:
                 emit("APF101", Severity.WARNING, Category.RELIABILITY, f"Outbound call '{name}' sets timeout=None (unbounded wait).", call_node.lineno, "Set a finite timeout.", cwe="CWE-400", conf="high")
 
-        # APF301: Unpinned npx/uvx subprocess list
         if name in ("subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_output") and call_node.args:
             first_arg = call_node.args[0]
             if isinstance(first_arg, ast.List) and len(first_arg.elts) >= 2:
@@ -543,32 +556,12 @@ def scan_python_source(
                     if pkg and (pkg.endswith("@latest") or (not re.search(r"@\d+\.\d+\.\d+", pkg) and "==" not in pkg)):
                         emit("APF301", Severity.WARNING, Category.SUPPLY_CHAIN, f"Subprocess launches unpinned package '{pkg}' via {cmd0}.", call_node.lineno, "Pin an exact package version.", cwe="CWE-1357", conf="high")
 
-        # APF306: Legacy MCP SSE client
         if name.endswith("sse_client") or name.endswith("SseServerTransport"):
             emit("APF306", Severity.WARNING, Category.SECURITY, f"'{name}' relies on legacy HTTP+SSE transport deprecated in MCP 2026-07-28.", call_node.lineno, "Migrate to stateless Streamable HTTP.", cwe="CWE-345", conf="high")
 
-        # APF306: Token passthrough
         if any(name.endswith(sfx) for sfx in (".call_tool", ".invoke_mcp", "mcp_client.call")):
-            if "headers" in kw_map and "authorization" in ast.unparse(kw_map["headers"].value).lower():
+            if "headers" in merged_vals and "authorization" in ast.unparse(merged_vals["headers"]).lower():
                 emit("APF306", Severity.ERROR, Category.SECURITY, "Potential MCP token passthrough forwarding Authorization header downstream.", call_node.lineno, "Mint scoped server-side credentials instead of forwarding caller tokens.", cwe="CWE-287", conf="medium")
-
-    compare_str_ids: set[int] = set()
-    for _cmp in ast.walk(tree):
-        if isinstance(_cmp, ast.Compare):
-            for _sub in ast.walk(_cmp):
-                if isinstance(_sub, ast.Constant) and isinstance(_sub.value, str):
-                    compare_str_ids.add(id(_sub))
-
-    rule_table_str_ids: set[int] = set()
-    for _top in tree.body:
-        if isinstance(_top, ast.Assign) and any(isinstance(t, ast.Name) and is_rule_table_name(t.id) for t in _top.targets):
-            for _sub in ast.walk(_top.value):
-                if isinstance(_sub, ast.Constant) and isinstance(_sub.value, str):
-                    rule_table_str_ids.add(id(_sub))
-        elif isinstance(_top, ast.AnnAssign) and isinstance(_top.target, ast.Name) and is_rule_table_name(_top.target.id) and _top.value is not None:
-            for _sub in ast.walk(_top.value):
-                if isinstance(_sub, ast.Constant) and isinstance(_sub.value, str):
-                    rule_table_str_ids.add(id(_sub))
 
     def check_global_strings() -> None:
         for node in ast.walk(tree):
@@ -589,28 +582,12 @@ def scan_python_source(
                 if "requeststate" in sval.lower() and not has_hmac_verify:
                     emit("APF306", Severity.WARNING, Category.SECURITY, "MCP requestState referenced without HMAC/integrity verification.", lno, "Verify requestState with hmac.compare_digest before trusting it.", cwe="CWE-345", conf="medium")
 
-    # Skip rule-table dicts cleanly
-    rule_table_dicts: set[int] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and is_rule_table_name(t.id) for t in node.targets):
-            for sub in ast.walk(node.value):
-                if isinstance(sub, ast.Dict):
-                    rule_table_dicts.add(id(sub))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and is_rule_table_name(node.target.id) and node.value is not None:
-            for sub in ast.walk(node.value):
-                if isinstance(sub, ast.Dict):
-                    rule_table_dicts.add(id(sub))
-
-    def check_dict_models_safe(root_node: ast.AST) -> None:
-        for node in ast.walk(root_node):
-            if isinstance(node, ast.Dict) and id(node) not in rule_table_dicts:
-                for k_node, v_node in zip(node.keys, node.values):
-                    if isinstance(k_node, ast.Constant) and k_node.value == "model" and isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
-                        check_model_id(v_node.value, getattr(v_node, "lineno", 1))
-
-    # Avoid duplicating findings: run targeted checks cleanly.
     check_global_strings()
-    check_dict_models_safe(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict) and id(node) not in rule_table_dicts:
+            for k_node, v_node in zip(node.keys, node.values):
+                if isinstance(k_node, ast.Constant) and k_node.value == "model" and isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
+                    check_model_id(v_node.value, getattr(v_node, "lineno", 1))
 
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -626,16 +603,7 @@ def scan_python_source(
                         emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", node.lineno, ep_msg, conf="high")
 
     if has_oauth_context and not has_issuer_check:
-        emit(
-            "APF306",
-            Severity.WARNING,
-            Category.SECURITY,
-            "MCP OAuth code-exchange flow lacks RFC 9207 'iss' issuer validation (MCP 2026-07-28).",
-            1,
-            "Verify the callback 'iss' parameter matches your expected authorization server issuer before redeeming the code.",
-            cwe="CWE-345",
-            conf="medium",
-        )
+        emit("APF306", Severity.WARNING, Category.SECURITY, "MCP OAuth code-exchange flow lacks RFC 9207 'iss' issuer validation (MCP 2026-07-28).", 1, "Verify the callback 'iss' parameter matches your expected authorization server issuer before redeeming the code.", cwe="CWE-345", conf="medium")
 
     def _expr_taint(expr: ast.AST, tainted: dict[str, tuple[TaintHop, ...]]) -> tuple[TaintHop, ...] | None:
         if isinstance(expr, ast.Call):
@@ -656,7 +624,7 @@ def scan_python_source(
                         arg_t = _expr_taint(expr.args[p_idx], tainted)
                         if arg_t is not None:
                             return arg_t + (TaintHop(cal_sum.file_path, cal_sum.line, cal_sum.name, "propagated"),)
-            if cname == "os.environ.get" or cname == "os.getenv":
+            if cname in ("os.environ.get", "os.getenv"):
                 return None
         if isinstance(expr, ast.Name):
             return tainted.get(expr.id)
@@ -679,6 +647,7 @@ def scan_python_source(
         tainted: dict[str, tuple[TaintHop, ...]] = {}
         local_str = dict(str_env)
         local_num = dict(num_env)
+        local_dicts = {k: dict(v) for k, v in global_dicts.items()}
         ssrf_safe: set[str] = set()
         path_safe: set[str] = set()
 
@@ -689,13 +658,30 @@ def scan_python_source(
         def walk_block(stmts: list[ast.stmt]) -> None:
             for stmt in stmts:
                 if isinstance(stmt, ast.If):
-                    for var_name in list(tainted.keys()):
-                        if _is_ssrf_guard(stmt.test, var_name):
-                            ssrf_safe.add(var_name)
-                        if _is_path_guard(stmt.test, var_name):
-                            path_safe.add(var_name)
-                    walk_block(stmt.body)
-                    walk_block(stmt.orelse)
+                    exits_early = _body_always_exits(stmt.body)
+                    if exits_early:
+                        # Early-return / raise guard protects statements AFTER the `if`.
+                        walk_block(stmt.body)
+                        for var_name in list(tainted.keys()):
+                            if _is_ssrf_guard(stmt.test, var_name):
+                                ssrf_safe.add(var_name)
+                            if _is_path_guard(stmt.test, var_name):
+                                path_safe.add(var_name)
+                        walk_block(stmt.orelse)
+                    else:
+                        saved_ssrf = set(ssrf_safe)
+                        saved_path = set(path_safe)
+                        for var_name in list(tainted.keys()):
+                            if _is_ssrf_guard(stmt.test, var_name):
+                                ssrf_safe.add(var_name)
+                            if _is_path_guard(stmt.test, var_name):
+                                path_safe.add(var_name)
+                        walk_block(stmt.body)
+                        ssrf_safe.clear()
+                        ssrf_safe.update(saved_ssrf)
+                        path_safe.clear()
+                        path_safe.update(saved_path)
+                        walk_block(stmt.orelse)
                     continue
                 if isinstance(stmt, ast.While):
                     if isinstance(stmt.test, ast.Constant) and stmt.test.value is True and not _has_loop_bound(stmt):
@@ -708,7 +694,7 @@ def scan_python_source(
                 if isinstance(stmt, ast.With):
                     for item in stmt.items:
                         if isinstance(item.context_expr, ast.Call):
-                            check_call(item.context_expr, local_str, local_num)
+                            check_call(item.context_expr, local_str, local_num, local_dicts)
                             check_sink_call(item.context_expr)
                     walk_block(stmt.body)
                     continue
@@ -734,6 +720,15 @@ def scan_python_source(
                                     local_num[tgt.id] = stmt.value.value
                                 if "model" in tgt.id.lower() and isinstance(stmt.value.value, str):
                                     check_model_id(stmt.value.value, stmt.lineno)
+                    elif isinstance(stmt.value, ast.Name) and stmt.value.id in local_str:
+                        for tgt in stmt.targets:
+                            if isinstance(tgt, ast.Name):
+                                local_str[tgt.id] = local_str[stmt.value.id]
+                    elif isinstance(stmt.value, ast.Dict):
+                        mapped_dict = _dict_str_key_map(stmt.value)
+                        for tgt in stmt.targets:
+                            if isinstance(tgt, ast.Name):
+                                local_dicts[tgt.id] = mapped_dict
                     if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
                         for ep, (ep_date, ep_msg) in RETIRED_API_ENDPOINTS.items():
                             if ep in stmt.value.value:
@@ -741,7 +736,7 @@ def scan_python_source(
                                 emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", stmt.lineno, ep_msg, conf="high")
                     for sub in ast.walk(stmt.value):
                         if isinstance(sub, ast.Call):
-                            check_call(sub, local_str, local_num)
+                            check_call(sub, local_str, local_num, local_dicts)
                             check_sink_call(sub)
                     t_flow = _expr_taint(stmt.value, tainted)
                     for tgt in stmt.targets:
@@ -754,14 +749,13 @@ def scan_python_source(
 
                 for sub in ast.walk(stmt):
                     if isinstance(sub, ast.Call):
-                        check_call(sub, local_str, local_num)
+                        check_call(sub, local_str, local_num, local_dicts)
                         check_sink_call(sub)
 
         def check_sink_call(call_node: ast.Call) -> None:
             cname = _dotted(call_node.func) or ""
             kw_map = {kw.arg: kw for kw in call_node.keywords if kw.arg is not None}
 
-            # Direct sinks
             if cname in ("os.system", "os.popen") and call_node.args:
                 t_flow = _expr_taint(call_node.args[0], tainted)
                 if t_flow is not None:
@@ -800,14 +794,13 @@ def scan_python_source(
                     hops = t_flow + (TaintHop(file_label, call_node.lineno, cname, "sink"),)
                     emit("APF204", Severity.ERROR, Category.SECURITY, f"Tainted URL reaches outbound HTTP sink '{cname}'.", call_node.lineno, "Validate HTTPS scheme and explicit host allowlist before requesting.", cwe="CWE-918", conf="high", taint_hops=hops)
 
-            # Cross-file / inter-procedural helper sinks from ProjectSymbolGraph
             cal_sum = summaries.get(cname) or summaries.get(cname.rsplit(".", 1)[-1])
             if cal_sum is not None and cal_sum.sink_rules_by_param:
                 for p_idx, rule_id, sink_line, sink_label in cal_sum.sink_rules_by_param:
                     if p_idx < len(call_node.args):
-                        t_flow = _expr_taint(call_node.args[p_idx], tainted)
+                        arg_expr = call_node.args[p_idx]
+                        t_flow = _expr_taint(arg_expr, tainted)
                         if t_flow is not None:
-                            arg_expr = call_node.args[p_idx]
                             arg_name = arg_expr.id if isinstance(arg_expr, ast.Name) else ""
                             if rule_id == "APF204" and arg_name in ssrf_safe:
                                 continue
@@ -848,7 +841,7 @@ def scan_python_source(
                             emit("APF102", Severity.WARNING, Category.RELIABILITY, "Broad exception handler silently swallows errors.", handler.lineno, "Catch specific exceptions and handle or re-raise.", cwe="CWE-390", conf="high")
                 for sub in ast.walk(stmt):
                     if isinstance(sub, ast.Call):
-                        check_call(sub, str_env, num_env)
+                        check_call(sub, str_env, num_env, global_dicts)
 
     visit_container(tree.body, [])
     return (findings, suppressed_count)

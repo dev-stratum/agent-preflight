@@ -1,5 +1,5 @@
 name: "agent-preflight"
-description: "Zero-dependency polyglot security, taint, MCP 2026-07-28, and OpenAI/Anthropic migration verification gate."
+description: "Zero-dependency AI/MCP security, cross-file taint, AI-BOM inventory, MCP 2026-07-28, and OpenAI/Anthropic migration verification gate."
 author: "dev-stratum"
 branding:
   icon: "shield"
@@ -11,7 +11,7 @@ inputs:
     required: false
     default: "."
   format:
-    description: "Output format: text, json, sarif, github, codex-csv, codex-json, or markdown-pr."
+    description: "Output format: text, json, sarif, github, codex-csv, codex-json, markdown-pr, or html."
     required: false
     default: "github"
   fail-on:
@@ -22,18 +22,30 @@ inputs:
     description: "Optional path to write a SARIF 2.1.0 report alongside stdout output."
     required: false
     default: ""
+  html-out:
+    description: "Optional path to write a self-contained offline HTML report."
+    required: false
+    default: ""
   baseline:
     description: "Optional path to a baseline JSON file suppressing acknowledged findings."
     required: false
     default: ""
   exclude:
-    description: "Optional comma-separated path segments or glob fragments to exclude."
+    description: "Optional comma-separated path fragments to exclude."
     required: false
     default: ""
   disable:
     description: "Optional comma-separated rule IDs to disable."
     required: false
     default: ""
+  only-rules:
+    description: "Optional comma-separated rule IDs to run exclusively."
+    required: false
+    default: ""
+  max-findings:
+    description: "Optional cap on emitted findings (0 = unlimited)."
+    required: false
+    default: "0"
   diff-ref:
     description: "Optional git ref for hunk-level PR diff scanning (e.g. origin/main)."
     required: false
@@ -78,9 +90,12 @@ runs:
         APF_FORMAT: ${{ inputs.format }}
         APF_FAIL_ON: ${{ inputs.fail-on }}
         APF_SARIF_OUT: ${{ inputs.sarif-out }}
+        APF_HTML_OUT: ${{ inputs.html-out }}
         APF_BASELINE: ${{ inputs.baseline }}
         APF_EXCLUDE: ${{ inputs.exclude }}
         APF_DISABLE: ${{ inputs.disable }}
+        APF_ONLY_RULES: ${{ inputs.only-rules }}
+        APF_MAX_FINDINGS: ${{ inputs.max-findings }}
         APF_DIFF_REF: ${{ inputs.diff-ref }}
         APF_VERIFY_CODEX: ${{ inputs.verify-codex-schema }}
       run: |
@@ -102,6 +117,9 @@ runs:
         if [[ -n "${APF_SARIF_OUT}" ]]; then
           ARGS+=("--sarif-out" "${APF_SARIF_OUT}")
         fi
+        if [[ -n "${APF_HTML_OUT}" ]]; then
+          ARGS+=("--html-out" "${APF_HTML_OUT}")
+        fi
         if [[ -n "${APF_BASELINE}" ]]; then
           ARGS+=("--baseline" "${APF_BASELINE}")
         fi
@@ -110,6 +128,12 @@ runs:
         fi
         if [[ -n "${APF_DISABLE}" ]]; then
           ARGS+=("--disable" "${APF_DISABLE}")
+        fi
+        if [[ -n "${APF_ONLY_RULES}" ]]; then
+          ARGS+=("--only-rules" "${APF_ONLY_RULES}")
+        fi
+        if [[ "${APF_MAX_FINDINGS}" != "0" && -n "${APF_MAX_FINDINGS}" ]]; then
+          ARGS+=("--max-findings" "${APF_MAX_FINDINGS}")
         fi
         if [[ -n "${APF_DIFF_REF}" ]]; then
           ARGS+=("--diff" "${APF_DIFF_REF}")

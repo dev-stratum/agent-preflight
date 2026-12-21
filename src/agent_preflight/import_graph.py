@@ -1,4 +1,4 @@
-"""Cross-file constant resolution and inter-procedural taint summaries."""
+"""Cross-file constant resolution and polyglot inter-procedural taint summaries."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Iterable
 
+from agent_preflight.clike_lexer import CLikeToken, tokenize_clike
 from agent_preflight.models import FunctionSummary
 
 _PY_FROM_IMPORT_RE = re.compile(
@@ -100,7 +101,7 @@ def _is_py_source_call(call_node: ast.Call) -> bool:
 
 
 def extract_python_summaries(abs_file: Path, raw_src: str) -> dict[str, FunctionSummary]:
-    """Extract intra-file parameter-to-sink and parameter-to-return summaries from Python AST."""
+    """Extract parameter-to-sink, parameter-to-return, and source-return summaries from Python AST."""
     summaries: dict[str, FunctionSummary] = {}
     try:
         tree = ast.parse(raw_src)
@@ -112,9 +113,8 @@ def extract_python_summaries(abs_file: Path, raw_src: str) -> dict[str, Function
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         params = [arg.arg for arg in node.args.posonlyargs] + [arg.arg for arg in node.args.args]
-        param_index = {name: idx for idx, name in enumerate(params)}
-        # Track local var -> set of param indices that flow into it
         taint_from: dict[str, set[int]] = {name: {idx} for idx, name in enumerate(params)}
+        source_vars: set[str] = set()
         returns_source = False
         return_indices: set[int] = set()
         sink_hits: list[tuple[int, str, int, str]] = []
@@ -122,21 +122,25 @@ def extract_python_summaries(abs_file: Path, raw_src: str) -> dict[str, Function
         for stmt in ast.walk(node):
             if isinstance(stmt, ast.Assign):
                 deps: set[int] = set()
-                for used in _expr_uses_names(stmt.value):
+                has_src_val = isinstance(stmt.value, ast.Call) and _is_py_source_call(stmt.value)
+                used_names = _expr_uses_names(stmt.value)
+                for used in used_names:
                     deps.update(taint_from.get(used, set()))
-                if isinstance(stmt.value, ast.Call) and _is_py_source_call(stmt.value):
-                    returns_source = returns_source or bool(
-                        isinstance(stmt, ast.Assign)
-                    )
-                if deps:
-                    for target in stmt.targets:
-                        if isinstance(target, ast.Name):
+                    if used in source_vars:
+                        has_src_val = True
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        if deps:
                             taint_from.setdefault(target.id, set()).update(deps)
+                        if has_src_val:
+                            source_vars.add(target.id)
             elif isinstance(stmt, ast.Return) and stmt.value is not None:
                 if isinstance(stmt.value, ast.Call) and _is_py_source_call(stmt.value):
                     returns_source = True
                 for used in _expr_uses_names(stmt.value):
                     return_indices.update(taint_from.get(used, set()))
+                    if used in source_vars:
+                        returns_source = True
             elif isinstance(stmt, ast.Call):
                 call_name = _dotted_name(stmt.func)
                 if call_name is not None and call_name in _PY_SINK_MAP:
@@ -149,7 +153,6 @@ def extract_python_summaries(abs_file: Path, raw_src: str) -> dict[str, Function
                         for idx in sorted(deps_arg):
                             sink_hits.append((idx, rule_id, getattr(stmt, "lineno", node.lineno), label))
 
-        # Keep clean summaries only if the function has param->sink, param->return, or source return.
         if sink_hits or return_indices or returns_source:
             summaries[node.name] = FunctionSummary(
                 name=node.name,
@@ -158,8 +161,143 @@ def extract_python_summaries(abs_file: Path, raw_src: str) -> dict[str, Function
                 param_names=tuple(params),
                 sink_rules_by_param=tuple(sink_hits),
                 returns_param_indices=tuple(sorted(return_indices)),
-                returns_tainted_source=returns_source and len(param_index) == 0,
+                returns_tainted_source=returns_source and len(params) == 0,
             )
+    return summaries
+
+
+def _match_delim(tokens: list[CLikeToken], open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for j in range(open_idx, len(tokens)):
+        if tokens[j].kind == "PUNCT" and tokens[j].value == open_ch:
+            depth += 1
+        elif tokens[j].kind == "PUNCT" and tokens[j].value == close_ch:
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(tokens) - 1
+
+
+def extract_clike_summaries(abs_file: Path, raw_src: str, lang: str) -> dict[str, FunctionSummary]:
+    """Extract parameter-to-sink taint summaries for TS/JS, Go, and Rust functions."""
+    summaries: dict[str, FunctionSummary] = {}
+    tokens = tokenize_clike(raw_src, lang=lang)
+    file_label = abs_file.as_posix()
+    n = len(tokens)
+    i = 0
+
+    while i < n - 3:
+        tok = tokens[i]
+        if tok.kind != "IDENT" or tok.value not in ("function", "func", "fn"):
+            i += 1
+            continue
+
+        cur = i + 1
+        if lang == "go" and cur < n and tokens[cur].value == "(":
+            # Skip Go method receiver `(r *T)` before function name.
+            rec_end = _match_delim(tokens, cur, "(", ")")
+            cur = rec_end + 1
+        if cur >= n or tokens[cur].kind != "IDENT":
+            i += 1
+            continue
+        fn_name = tokens[cur].value
+        fn_line = tokens[cur].line
+        cur += 1
+
+        # Skip Rust/TS generic parameters `<...>`
+        if cur < n and tokens[cur].value == "<":
+            g_depth = 1
+            cur += 1
+            while cur < n and g_depth > 0:
+                if tokens[cur].value == "<":
+                    g_depth += 1
+                elif tokens[cur].value == ">":
+                    g_depth -= 1
+                cur += 1
+        if cur >= n or tokens[cur].value != "(":
+            i += 1
+            continue
+        p_end = _match_delim(tokens, cur, "(", ")")
+
+        params: list[str] = []
+        chunk: list[CLikeToken] = []
+        depth = 0
+        for k in range(cur + 1, p_end):
+            pt = tokens[k]
+            if pt.value in ("(", "[", "{", "<"):
+                depth += 1
+            elif pt.value in (")", "]", "}", ">"):
+                depth = max(0, depth - 1)
+            elif pt.value == "," and depth == 0:
+                if chunk and chunk[0].kind == "IDENT":
+                    params.append(chunk[0].value)
+                chunk = []
+                continue
+            chunk.append(pt)
+        if chunk and chunk[0].kind == "IDENT":
+            params.append(chunk[0].value)
+
+        b_open = p_end + 1
+        while b_open < n and tokens[b_open].value not in ("{", ";"):
+            b_open += 1
+        if b_open >= n or tokens[b_open].value != "{":
+            i = p_end + 1
+            continue
+        b_end = _match_delim(tokens, b_open, "{", "}")
+        body_text = raw_src[tokens[b_open].start : tokens[b_end].end].lower()
+        has_ssrf_guard = (
+            'protocol !== "https:"' in body_text
+            or 'protocol != "https:"' in body_text
+            or 'scheme != "https"' in body_text
+            or 'scheme !== "https"' in body_text
+        )
+
+        taint_from: dict[str, set[int]] = {name: {idx} for idx, name in enumerate(params)}
+        sink_hits: list[tuple[int, str, int, str]] = []
+        for m in range(b_open + 1, b_end):
+            mt = tokens[m]
+            if mt.kind == "IDENT" and m + 2 < b_end and tokens[m + 1].value in ("=", ":="):
+                rhs = tokens[m + 2]
+                if rhs.kind == "IDENT" and rhs.value in taint_from:
+                    taint_from.setdefault(mt.value, set()).update(taint_from[rhs.value])
+
+            rule_id = ""
+            sink_label = ""
+            arg_open = -1
+            if lang == "js" and mt.value in ("exec", "execSync", "spawnSync") and m + 1 < b_end and tokens[m + 1].value == "(":
+                rule_id, sink_label, arg_open = "APF201", mt.value, m + 1
+            elif lang == "js" and mt.value == "eval" and m + 1 < b_end and tokens[m + 1].value == "(":
+                rule_id, sink_label, arg_open = "APF202", "eval", m + 1
+            elif lang == "js" and mt.value in ("readFile", "readFileSync") and m + 1 < b_end and tokens[m + 1].value == "(":
+                rule_id, sink_label, arg_open = "APF203", mt.value, m + 1
+            elif lang == "js" and mt.value == "fetch" and m + 1 < b_end and tokens[m + 1].value == "(" and not has_ssrf_guard:
+                rule_id, sink_label, arg_open = "APF204", "fetch", m + 1
+            elif lang == "go" and mt.value == "Command" and m >= 2 and tokens[m - 2].value == "exec" and m + 1 < b_end and tokens[m + 1].value == "(":
+                rule_id, sink_label, arg_open = "APF201", "exec.Command", m + 1
+            elif lang == "go" and mt.value == "Get" and m >= 2 and tokens[m - 2].value == "http" and m + 1 < b_end and tokens[m + 1].value == "(" and not has_ssrf_guard:
+                rule_id, sink_label, arg_open = "APF204", "http.Get", m + 1
+            elif lang == "rs" and mt.value == "Command" and m + 3 < b_end and tokens[m + 1].value == "::" and tokens[m + 2].value == "new" and tokens[m + 3].value == "(":
+                rule_id, sink_label, arg_open = "APF201", "Command::new", m + 3
+
+            if rule_id and arg_open != -1:
+                arg_end = _match_delim(tokens, arg_open, "(", ")")
+                matched_indices: set[int] = set()
+                for a in range(arg_open + 1, arg_end):
+                    if tokens[a].kind == "IDENT" and tokens[a].value in taint_from:
+                        matched_indices.update(taint_from[tokens[a].value])
+                for p_idx in sorted(matched_indices):
+                    sink_hits.append((p_idx, rule_id, mt.line, sink_label))
+
+        if sink_hits:
+            summaries[fn_name] = FunctionSummary(
+                name=fn_name,
+                file_path=file_label,
+                line=fn_line,
+                param_names=tuple(params),
+                sink_rules_by_param=tuple(sink_hits),
+            )
+        i = b_end + 1
+
     return summaries
 
 
@@ -178,7 +316,7 @@ def _parse_import_items(raw_list: str) -> list[tuple[str, str]]:
 
 
 class ProjectSymbolGraph:
-    """Tracks exported string/numeric constants and function taint summaries across files."""
+    """Tracks exported constants and polyglot function taint summaries across files."""
 
     def __init__(self) -> None:
         self._str_exports: dict[Path, dict[str, str]] = {}
@@ -291,10 +429,11 @@ class ProjectSymbolGraph:
             for orig, alias in _parse_import_items(match.group(1)):
                 js_reex.append((rel, orig, alias))
         self._js_reexports[abs_file] = js_reex
+        self._fn_summaries[abs_file] = extract_clike_summaries(abs_file, raw_src, "js")
 
     def _index_go(
         self,
-        _abs_file: Path,
+        abs_file: Path,
         raw_src: str,
         str_map: dict[str, str],
         num_map: dict[str, int],
@@ -314,6 +453,7 @@ class ProjectSymbolGraph:
                     str_map[name] = str_val
                 elif match.group(4) is not None:
                     num_map[name] = int(match.group(4))
+        self._fn_summaries[abs_file] = extract_clike_summaries(abs_file, raw_src, "go")
 
     def _index_rust(
         self,
@@ -339,6 +479,7 @@ class ProjectSymbolGraph:
                 prefix, leaf = mod_path.rsplit("::", 1)
                 uses.append((prefix, leaf))
         self._rust_uses[abs_file] = uses
+        self._fn_summaries[abs_file] = extract_clike_summaries(abs_file, raw_src, "rs")
 
     def _resolve_py_module(self, importer: Path, mod_spec: str) -> Path | None:
         dots = len(mod_spec) - len(mod_spec.lstrip("."))
@@ -461,7 +602,6 @@ class ProjectSymbolGraph:
                 fn_sum = self._fn_summaries.get(dep, {}).get(orig)
                 if fn_sum is not None:
                     summaries[alias] = fn_sum
-            # Also include local file summaries for intra-file helper calls.
             for local_name, fn_sum in self._fn_summaries.get(norm, {}).items():
                 summaries.setdefault(local_name, fn_sum)
         elif suffix in _JS_EXTS:
@@ -475,12 +615,16 @@ class ProjectSymbolGraph:
                 n_val = self._lookup_symbol_num(dep, orig, set(), 0)
                 if n_val is not None:
                     num_vars[alias] = n_val
+                fn_sum = self._fn_summaries.get(dep, {}).get(orig)
+                if fn_sum is not None:
+                    summaries[alias] = fn_sum
         elif suffix == ".go":
             for sibling in self._dir_go_files.get(norm.parent, []):
                 if sibling == norm:
                     continue
                 str_vars.update(self._str_exports.get(sibling, {}))
                 num_vars.update(self._num_exports.get(sibling, {}))
+                summaries.update(self._fn_summaries.get(sibling, {}))
         elif suffix == ".rs":
             for mod_path, sym in self._rust_uses.get(norm, []):
                 dep = self._resolve_rust_module(norm, mod_path)
@@ -492,5 +636,8 @@ class ProjectSymbolGraph:
                 n_val = self._num_exports.get(dep, {}).get(sym)
                 if n_val is not None:
                     num_vars[sym] = n_val
+                fn_sum = self._fn_summaries.get(dep, {}).get(sym)
+                if fn_sum is not None:
+                    summaries[sym] = fn_sum
 
         return (str_vars, num_vars, summaries)

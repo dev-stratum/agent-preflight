@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-TOOL_VERSION = "0.3.1"
+TOOL_VERSION = "0.4.0"
 
 
 class Severity(str, Enum):
@@ -132,6 +132,7 @@ class ScanReport:
     files_scanned: int = 0
     suppressed_count: int = 0
     errors: list[str] = field(default_factory=list)
+    truncated_count: int = 0
 
     @property
     def error_count(self) -> int:

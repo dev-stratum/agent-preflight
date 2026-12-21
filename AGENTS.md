@@ -1,6 +1,6 @@
 # Repository Guidance for Coding Agents
 
-This repository hosts `agent-preflight`, a zero-dependency, offline Python 3.10+ static analysis, taint, codemod, MCP 2026-07-28, and migration verification suite for AI/agent codebases.
+This repository hosts `agent-preflight`, a zero-dependency, offline Python 3.10+ security, cross-file taint, AI-BOM inventory, MCP `2026-07-28`, and LLM migration verification suite.
 
 ## Core Engineering Invariants
 
@@ -13,19 +13,22 @@ This repository hosts `agent-preflight`, a zero-dependency, offline Python 3.10+
 
 ## Architecture Overview
 
-- `src/agent_preflight/models.py` — Core dataclasses, enums, rule metadata, and `FunctionSummary`.
-- `src/agent_preflight/rules.py` — 23 rules (`APF001`–`APF009`, `APF101`–`APF104`, `APF201`–`APF204`, `APF301`–`APF306`), date-aware OpenAI (incl. GPT-6.2/6.3 Astra) and Anthropic (incl. Claude 4.x/4.5 retirements & API `2026-10-21`) schedules.
-- `src/agent_preflight/structured_data.py` — Zero-dependency Python 3.10+ TOML and line-aware YAML parsers.
-- `src/agent_preflight/import_graph.py` — Cross-file constant resolution and inter-procedural function taint summaries for Python, JS/TS, Go, and Rust.
-- `src/agent_preflight/clike_lexer.py` — Shared tokenizer for TypeScript, TSX, JavaScript, Go, and Rust.
-- `src/agent_preflight/py_scanner.py` — Python `ast` + `tokenize` scanner with cross-file taint propagation.
-- `src/agent_preflight/polyglot_scanner.py` — TS/TSX/JS/Go/Rust structural, rule, and taint scanner.
-- `src/agent_preflight/js_scanner.py` — Compatibility shim delegating to `polyglot_scanner.py`.
-- `src/agent_preflight/manifest_scanner.py` — MCP config, `codex.toml`, `SKILL.md`/`AGENTS.md`/`CLAUDE.md`, and GitHub Actions YAML security scanner.
-- `src/agent_preflight/codemod.py` — AST/token-span codemods (comments and string literals are never rewritten).
-- `src/agent_preflight/sarif.py` — SARIF 2.1.0, live `openai/codex-security` 13-column CSV & `codex-security.findings` v1.0 JSON exporters (`scanId`, line-independent `identity.anchor`, `informational` enum) + schema validators, and `markdown-pr` formatter.
-- `src/agent_preflight/stream_gate.py` — Runtime `StreamToolCallGate`, `guard_tool_stream`, and `McpToolFirewall` (turn-by-turn delayed rug-pull detection + HMAC state-handle binding).
-- `src/agent_preflight/cli.py` — CLI entry point with parent-walk `.preflight.json`, hunk-level `--diff`/`--staged`, `--baseline`, `--fix`, and `--verify-codex-schema`.
+- `models.py` — Core dataclasses, enums, rule metadata, and `FunctionSummary`.
+- `rules.py` — 23 rules (`APF001`–`APF009`, `APF101`–`APF104`, `APF201`–`APF204`, `APF301`–`APF306`), date-aware OpenAI (incl. `dall-e-2`/`3`, `ft:` fine-tunes, GPT-6.2/6.3 Astra) and Anthropic (Claude 4.x/4.5 retirements & API `2026-10-21`) schedules, and opt-in safe model migration map.
+- `structured_data.py` — Zero-dependency Python 3.10+ TOML and line-aware YAML parsers.
+- `clike_lexer.py` — Shared tokenizer for TypeScript, TSX, JavaScript, Go, and Rust.
+- `import_graph.py` — Cross-file constant resolution and inter-procedural function taint summaries for Python, TS/JS, Go, and Rust.
+- `py_scanner.py` — Python AST scanner with dict-unpack propagation, early-return sanitizer narrowing, and cross-file taint.
+- `polyglot_scanner.py` — TS/TSX/JS/Go/Rust structural, rule, and cross-file taint scanner.
+- `js_scanner.py` — Thin compatibility shim delegating to `polyglot_scanner.py`.
+- `manifest_scanner.py` — MCP configs (incl. Cursor, VS Code, Cline, OpenCode, `codex.toml`), Agent Skills, and GitHub Actions YAML scanner.
+- `codemod.py` — AST/token-span codemods (never rewrites comments or strings; model migrations require explicit opt-in).
+- `inventory.py` — Offline AI-BOM inventory & earliest-retirement countdown.
+- `mcp_audit.py` — Offline single- and multi-turn MCP `tools/list` snapshot verifier (poisoning + drift).
+- `html_report.py` — Self-contained, zero-CDN, zero-script HTML audit report renderer.
+- `sarif.py` — SARIF 2.1.0, live `openai/codex-security` 13-col CSV & `codex-security.findings` v1.0 JSON (`scanId`, line-independent `identity.anchor`, `informational` enum) + validators, and `markdown-pr`.
+- `stream_gate.py` — Runtime `StreamToolCallGate`, `guard_tool_stream`, and `McpToolFirewall`.
+- `cli.py` — CLI entry point supporting default `scan`, `inventory`, `audit-mcp`, and `doctor` subcommands.
 
 ## Verification Commands
 
@@ -34,10 +37,10 @@ pytest -v
 mypy --strict src
 python benchmarks/evaluate.py --strict
 python -m agent_preflight --fail-on note src integrations AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
-python -m agent_preflight --format codex-json --verify-codex-schema --fail-on none benchmarks/vulnerable
+python -m agent_preflight doctor
 ```
 
 ## Codex Security Interoperability
 
-- Upload SARIF 2.1.0 to GitHub Code Scanning via `github/codeql-action/upload-sarif@v4` and pull via `npx @openai/codex-security import github`.
-- Import `agent-preflight --format codex-csv` or `--format codex-json` directly with `codex-security scan import codex-findings.csv`, `codex-security scan import codex-findings.json --json`, or `codex-security publish scan --to cloud --csv codex-findings.csv --dry-run`.
+- Upload SARIF 2.1.0 via `github/codeql-action/upload-sarif@v4` and pull via `npx @openai/codex-security import github`.
+- Import CSV/JSON directly with `codex-security scan import codex-findings.csv`, `codex-security scan import codex-findings.json --json`, or `codex-security publish scan --to cloud --csv codex-findings.csv --dry-run`.

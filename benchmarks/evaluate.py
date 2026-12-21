@@ -1,4 +1,4 @@
-"""Standalone offline benchmark harness verifying polyglot precision and recall."""
+"""Standalone offline benchmark harness verifying polyglot precision, recall, and cross-file taint."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_s
 from agent_preflight.polyglot_scanner import scan_clike_source  # noqa: E402
 from agent_preflight.py_scanner import scan_python_source  # noqa: E402
 
-REF_DATE = date(2026, 12, 19)
+REF_DATE = date(2026, 12, 20)
 
 EXPECTED_VULNERABLE_RULES: dict[str, set[str]] = {
     "openai_legacy_and_taint.py": {
@@ -26,10 +26,13 @@ EXPECTED_VULNERABLE_RULES: dict[str, set[str]] = {
         "APF201", "APF202", "APF203", "APF204",
         "APF301", "APF302", "APF303",
     },
+    "finetune_dalle_persistent.py": {"APF001", "APF008"},
     "anthropic_api_breaks.py": {"APF001", "APF003", "APF004", "APF009"},
     "mcp_oauth_client.py": {"APF306"},
     "cross_file_sink.py": set(),
     "cross_file_source.py": {"APF201"},
+    "ts_cross_sink.ts": set(),
+    "ts_cross_source.ts": {"APF201"},
     "agent_client.ts": {"APF001", "APF002", "APF003", "APF006", "APF009", "APF101", "APF102", "APF201", "APF204"},
     "mcp_gateway.go": {"APF101", "APF102", "APF201", "APF204"},
     "tool_runner.rs": {"APF104", "APF201"},
@@ -58,11 +61,35 @@ def _scan_dir(folder: Path) -> tuple[dict[str, set[str]], dict[str, list[object]
                 reference_date=REF_DATE,
             )
         elif ext in (".ts", ".tsx", ".js", ".mjs", ".cjs"):
-            found, _ = scan_clike_source(raw_src, target.as_posix(), lang="js", initial_str_vars=str_vars, initial_num_vars=num_vars, reference_date=REF_DATE)
+            found, _ = scan_clike_source(
+                raw_src,
+                target.as_posix(),
+                lang="js",
+                initial_str_vars=str_vars,
+                initial_num_vars=num_vars,
+                callee_summaries=callee_sums,
+                reference_date=REF_DATE,
+            )
         elif ext == ".go":
-            found, _ = scan_clike_source(raw_src, target.as_posix(), lang="go", initial_str_vars=str_vars, initial_num_vars=num_vars, reference_date=REF_DATE)
+            found, _ = scan_clike_source(
+                raw_src,
+                target.as_posix(),
+                lang="go",
+                initial_str_vars=str_vars,
+                initial_num_vars=num_vars,
+                callee_summaries=callee_sums,
+                reference_date=REF_DATE,
+            )
         elif ext == ".rs":
-            found, _ = scan_clike_source(raw_src, target.as_posix(), lang="rs", initial_str_vars=str_vars, initial_num_vars=num_vars, reference_date=REF_DATE)
+            found, _ = scan_clike_source(
+                raw_src,
+                target.as_posix(),
+                lang="rs",
+                initial_str_vars=str_vars,
+                initial_num_vars=num_vars,
+                callee_summaries=callee_sums,
+                reference_date=REF_DATE,
+            )
         elif is_manifest_target(target):
             found = scan_manifest_source(raw_src, target.as_posix())
         else:
@@ -98,14 +125,22 @@ def evaluate(strict: bool = False) -> tuple[int, int, int, float, float, float]:
         if extra:
             details.append(f"EXTRA {fname}: {extra}")
 
-    # Verify cross-file taint flow references cross_file_sink.py
-    cf_items = vuln_findings.get("cross_file_source.py", [])
-    has_cross_hop = any(
+    py_cf_items = vuln_findings.get("cross_file_source.py", [])
+    has_py_cross = any(
         any("cross_file_sink.py" in hop.file_path for hop in getattr(item, "taint_hops", ()))
-        for item in cf_items
+        for item in py_cf_items
     )
-    if not has_cross_hop:
-        details.append("MISS cross-file taint hop referencing cross_file_sink.py")
+    if not has_py_cross:
+        details.append("MISS Python cross-file taint hop referencing cross_file_sink.py")
+        fn += 1
+
+    ts_cf_items = vuln_findings.get("ts_cross_source.ts", [])
+    has_ts_cross = any(
+        any("ts_cross_sink.ts" in hop.file_path for hop in getattr(item, "taint_hops", ()))
+        for item in ts_cf_items
+    )
+    if not has_ts_cross:
+        details.append("MISS TypeScript cross-file taint hop referencing ts_cross_sink.ts")
         fn += 1
 
     for fname, actual in clean_rules.items():
@@ -118,7 +153,7 @@ def evaluate(strict: bool = False) -> tuple[int, int, int, float, float, float]:
     print(f"Benchmark: TP={tp} FP={fp} FN={fn} Precision={precision:.1f}% Recall={recall:.1f}% Elapsed={elapsed_ms:.1f}ms")
     for line_msg in details:
         print(f"  {line_msg}")
-    if strict and (fp > 0 or fn > 0 or not has_cross_hop):
+    if strict and (fp > 0 or fn > 0 or not has_py_cross or not has_ts_cross):
         raise SystemExit(1)
     return (tp, fp, fn, precision, recall, elapsed_ms)
 

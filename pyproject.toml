@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-preflight"
-version = "0.3.1"
-description = "Zero-dependency polyglot security, taint, codemod, MCP 2026-07-28, and OpenAI/Anthropic migration verification suite."
+version = "0.4.0"
+description = "Zero-dependency AI/MCP security, cross-file taint, AI-BOM inventory, AST codemod, and OpenAI/Anthropic migration verification suite."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,10 +13,12 @@ requires-python = ">=3.10"
 authors = [{ name = "dev-stratum" }]
 keywords = [
     "ai-security",
+    "ai-bom",
     "mcp",
     "sarif",
     "static-analysis",
     "taint-analysis",
+    "codemod",
     "openai",
     "anthropic",
     "codex-security",

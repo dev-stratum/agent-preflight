@@ -1,4 +1,4 @@
-"""Unified TS/TSX/JS, Go, and Rust scanner consuming clike_lexer."""
+"""Unified TS/TSX/JS, Go, and Rust scanner with polyglot cross-file taint support."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import re
 from datetime import date
 
 from agent_preflight.clike_lexer import CLikeToken, tokenize_clike
-from agent_preflight.models import Category, Finding, Severity, TaintHop
+from agent_preflight.models import Category, Finding, FunctionSummary, Severity, TaintHop
 from agent_preflight.rules import (
     CONTEXT_CLIFF_TOKEN_THRESHOLD,
     GPT6_LUNA_MODEL,
@@ -86,7 +86,6 @@ def _match_paren_end(tokens: list[CLikeToken], open_idx: int) -> int:
 
 
 def _skip_rust_test_ranges(tokens: list[CLikeToken]) -> set[int]:
-    """Return token indices inside #[cfg(test)] items so test .unwrap() is allowed."""
     skipped: set[int] = set()
     i = 0
     while i < len(tokens) - 4:
@@ -110,10 +109,8 @@ def _skip_rust_test_ranges(tokens: list[CLikeToken]) -> set[int]:
 
 
 def _extract_fn_params(tokens: list[CLikeToken], start_idx: int, lang: str) -> list[str]:
-    """Extract parameter names for TS/JS, Go (handling receivers), and Rust (handling <'a> lifetimes)."""
     i = start_idx
     if lang == "go" and i < len(tokens) and tokens[i].value == "(":
-        # Check if Go method receiver precedes function name: func (g *T) Name(...)
         rec_end = _match_paren_end(tokens, i)
         if rec_end + 2 < len(tokens) and tokens[rec_end + 1].kind == "IDENT" and tokens[rec_end + 2].value == "(":
             i = rec_end + 2
@@ -158,6 +155,26 @@ def _extract_fn_params(tokens: list[CLikeToken], start_idx: int, lang: str) -> l
     return params
 
 
+def _split_arg_groups(tokens: list[CLikeToken], open_paren: int, close_paren: int) -> list[list[CLikeToken]]:
+    groups: list[list[CLikeToken]] = []
+    cur: list[CLikeToken] = []
+    depth = 0
+    for k in range(open_paren + 1, close_paren):
+        tok = tokens[k]
+        if tok.value in ("(", "[", "{"):
+            depth += 1
+        elif tok.value in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif tok.value == "," and depth == 0:
+            groups.append(cur)
+            cur = []
+            continue
+        cur.append(tok)
+    if cur:
+        groups.append(cur)
+    return groups
+
+
 def _find_obj_prop(tokens: list[CLikeToken], open_brace: int, close_brace: int, key_name: str) -> int | None:
     depth = 0
     for i in range(open_brace + 1, close_brace):
@@ -166,7 +183,7 @@ def _find_obj_prop(tokens: list[CLikeToken], open_brace: int, close_brace: int, 
             depth += 1
         elif tok.value in ("}", "]", ")"):
             depth = max(0, depth - 1)
-        elif depth == 0 and tok.value == key_name or (depth == 0 and tok.kind == "STR" and tok.str_value == key_name):
+        elif (depth == 0 and tok.value == key_name) or (depth == 0 and tok.kind == "STR" and tok.str_value == key_name):
             if i + 1 < close_brace and tokens[i + 1].value == ":":
                 return i + 2
     return None
@@ -187,6 +204,7 @@ def scan_clike_source(
     *,
     initial_str_vars: dict[str, str] | None = None,
     initial_num_vars: dict[str, int] | None = None,
+    callee_summaries: dict[str, FunctionSummary] | None = None,
     extra_retirements: dict[str, tuple[str, str, str]] | None = None,
     reference_date: date | None = None,
 ) -> tuple[list[Finding], int]:
@@ -233,21 +251,21 @@ def scan_clike_source(
     rust_test_skip = _skip_rust_test_ranges(tokens) if lang == "rs" else set()
     str_env: dict[str, str] = dict(initial_str_vars or {})
     num_env: dict[str, int] = dict(initial_num_vars or {})
+    summaries: dict[str, FunctionSummary] = dict(callee_summaries or {})
     raw_low = raw_src.lower()
     has_ssrf_guard_file = (
-        ("protocol !== \"https:\"" in raw_low)
-        or ("protocol != \"https:\"" in raw_low)
-        or ("scheme != \"https\"" in raw_low)
-        or ("scheme !== \"https\"" in raw_low)
-        or ("allowed_hosts" in raw_low)
+        'protocol !== "https:"' in raw_low
+        or 'protocol != "https:"' in raw_low
+        or 'scheme != "https"' in raw_low
+        or 'scheme !== "https"' in raw_low
+        or "allowed_hosts" in raw_low
     )
     has_oauth_ctx = any(k in raw_low for k in ("exchange_code", "exchangecode", "token_endpoint", "/oauth/token"))
-    has_iss_check = any(k in raw_low for k in ("validateoauthissuer", "validate_issuer", "allowedissuer", "expectedissuer", "\"iss\""))
-    has_hmac_verify = any(k in raw_low for k in ("hmac.equal", "timingSafeEqual".lower(), "verify_state_handle", "verifystatehandle"))
+    has_iss_check = any(k in raw_low for k in ("validateoauthissuer", "validate_issuer", "allowedissuer", "expectedissuer", '"iss"'))
+    has_hmac_verify = any(k in raw_low for k in ("hmac.equal", "timingsafeequal", "verify_state_handle", "verifystatehandle"))
     has_responses_ctx = "responses.create" in raw_low or "responses.stream" in raw_low
     has_chat_ctx = "chat.completions.create" in raw_low
 
-    # Pass 1: Collect simple local const string/number literals
     for i in range(len(tokens) - 3):
         t0, t1, t2, t3 = tokens[i], tokens[i + 1], tokens[i + 2], tokens[i + 3]
         if t0.kind == "IDENT" and t0.value in ("const", "let", "var") and t1.kind == "IDENT" and t2.value in ("=", ":="):
@@ -256,13 +274,13 @@ def scan_clike_source(
             elif t3.kind == "NUM" and t3.value.replace("_", "").isdigit():
                 num_env[t1.value] = int(t3.value.replace("_", ""))
 
-    # Pass 2: Token-level string, secret, endpoint, MCP, Rust panic, Go client, and object-literal checks
     for i, tok in enumerate(tokens):
         if i in rust_test_skip:
             continue
 
         if tok.kind == "STR":
             sval = tok.str_value
+            prev_is_cmp = i > 0 and tokens[i - 1].value in ("==", "!=", "===", "!==")
             if _HIDDEN_UNICODE_RE.search(sval):
                 emit("APF305", Severity.ERROR, Category.SECURITY, "Hidden bidirectional or zero-width Unicode character in string literal.", tok.line, "Remove invisible Unicode characters.", col=tok.col, cwe="CWE-74")
             for label, pat in _SECRET_PATTERNS:
@@ -272,7 +290,6 @@ def scan_clike_source(
                 if ep in sval:
                     status, sev, _days = resolve_retirement_status(ep_date, reference_date)
                     emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", tok.line, ep_msg, col=tok.col)
-            prev_is_cmp = i > 0 and tokens[i - 1].value in ("==", "!=", "===", "!==")
             if not prev_is_cmp and sval.strip().lower() == "mcp-session-id":
                 emit("APF306", Severity.WARNING, Category.SECURITY, "Deprecated 'Mcp-Session-Id' header used (removed in MCP 2026-07-28).", tok.line, "Use stateless MCP requests with HMAC-bound state handles.", col=tok.col, cwe="CWE-345")
             if _NON_LOOPBACK_HTTP_RE.match(sval.strip()) and ("mcp" in sval.lower() or "/sse" in sval.lower()):
@@ -282,20 +299,17 @@ def scan_clike_source(
             if sval.lower().rstrip("/").endswith("/sse") and "mcp" in raw_low:
                 emit("APF306", Severity.WARNING, Category.SECURITY, "Legacy HTTP+SSE MCP endpoint deprecated in MCP 2026-07-28.", tok.line, "Migrate to stateless Streamable HTTP.", col=tok.col, cwe="CWE-345")
 
-        # Rust .unwrap() / .expect() outside #[cfg(test)]
         if lang == "rs" and tok.kind == "PUNCT" and tok.value == "." and i + 2 < len(tokens):
             meth = tokens[i + 1]
             if meth.kind == "IDENT" and meth.value in ("unwrap", "expect") and tokens[i + 2].value == "(":
                 emit("APF104", Severity.WARNING, Category.RELIABILITY, f"Rust '.{meth.value}()' can panic in production.", meth.line, "Propagate errors with '?' or match/unwrap_or_else.", col=meth.col, cwe="CWE-248")
 
-        # Go http.Client{} without Timeout
         if lang == "go" and tok.kind == "IDENT" and tok.value == "http" and i + 3 < len(tokens):
             if tokens[i + 1].value == "." and tokens[i + 2].value == "Client" and tokens[i + 3].value == "{":
                 end_b = _match_brace_end(tokens, i + 3)
                 if _find_obj_prop(tokens, i + 3, end_b, "Timeout") is None:
                     emit("APF101", Severity.WARNING, Category.RELIABILITY, "Go http.Client omits explicit Timeout.", tok.line, "Set http.Client{Timeout: 15 * time.Second}.", col=tok.col, cwe="CWE-400")
 
-        # Go discarded error via `_ = call()` (ignoring `_ = c` variable silencing and `mac.Write`)
         if lang == "go" and tok.kind == "IDENT" and tok.value == "_" and i + 3 < len(tokens):
             if tokens[i + 1].value == "=" and tokens[i + 2].kind == "IDENT":
                 is_call = False
@@ -306,11 +320,10 @@ def scan_clike_source(
                     if tokens[look].value in (";", "}", "\n"):
                         break
                 prev_comma = i > 0 and tokens[i - 1].value == ","
-                is_hash_write = i >= 1 and prev_comma and tokens[i + 2].value in ("mac", "hash", "buf", "sb", "h")
+                is_hash_write = prev_comma and tokens[i + 2].value in ("mac", "hash", "buf", "sb", "h")
                 if is_call and not is_hash_write:
                     emit("APF102", Severity.WARNING, Category.RELIABILITY, "Go error return value discarded via '_ = ...()'.", tok.line, "Check and handle returned errors explicitly.", col=tok.col, cwe="CWE-390", conf="medium")
 
-        # Go/JS empty catch / unbounded loops
         if lang == "js" and tok.kind == "IDENT" and tok.value == "catch":
             k = i + 1
             if k < len(tokens) and tokens[k].value == "(":
@@ -329,7 +342,6 @@ def scan_clike_source(
                     if not (body_vals & {"break", "return", "throw", "panic"}):
                         emit("APF104", Severity.WARNING, Category.RELIABILITY, "Unbounded 'while (true)' loop lacks break/return.", tok.line, "Add an explicit step budget or termination guard.", col=tok.col, cwe="CWE-835", conf="medium")
 
-        # JS/TS/Rust/Go object literal inspection for OpenAI/Anthropic/MCP rules
         if tok.kind == "PUNCT" and tok.value == "{":
             end_b = _match_brace_end(tokens, i)
             if end_b - i > 200:
@@ -363,6 +375,11 @@ def scan_clike_source(
                         inst_i = _find_obj_prop(tokens, i, end_b, "instructions")
                         if inst_i is not None:
                             emit("APF006", Severity.WARNING, Category.MIGRATION, f"Top-level 'instructions' is NOT prompt-cached on '{model_val}'.", tokens[inst_i].line, "Move reusable instructions into the first developer message in input.", col=tokens[inst_i].col)
+                        pers_i = _find_obj_prop(tokens, i, end_b, "persistent")
+                        if pers_i is not None and pers_i < end_b and tokens[pers_i].value == "true":
+                            has_bounds = any(_find_obj_prop(tokens, i, end_b, bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
+                            if not has_bounds:
+                                emit("APF008", Severity.WARNING, Category.SECURITY, "Persistent autonomous mode omits max_turns, max_steps, timeout, or approval_policy bounds.", tokens[pers_i].line, "Add explicit turn/time/approval bounds.", col=tokens[pers_i].col, cwe="CWE-250")
                         r_i = _find_obj_prop(tokens, i, end_b, "reasoning")
                         if r_i is not None and r_i < end_b and tokens[r_i].value == "{":
                             r_end = _match_brace_end(tokens, r_i)
@@ -377,8 +394,13 @@ def scan_clike_source(
                                     emit("APF003", Severity.WARNING, Category.MIGRATION, f"Migrate reasoning.effort='minimal' to 'low' on '{model_val}'.", tokens[eff_i].line, "Use effort: 'low'.", col=tokens[eff_i].col)
                             mode_i = _find_obj_prop(tokens, r_i, r_end, "mode")
                             if mode_i is not None and mode_i < r_end and model_norm in GPT63_MODELS:
-                                if _resolve_str_tok(tokens[mode_i], str_env) == "pro":
+                                mv = _resolve_str_tok(tokens[mode_i], str_env)
+                                if mv == "pro":
                                     emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra removed reasoning.mode='pro'.", tokens[mode_i].line, "Remove mode: 'pro' or switch to 'standard'.", col=tokens[mode_i].col)
+                                elif mv == "persistent":
+                                    has_bounds = any(_find_obj_prop(tokens, i, end_b, bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
+                                    if not has_bounds:
+                                        emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits turn/time/approval bounds.", tokens[mode_i].line, "Add explicit max_turns/timeout/approval_policy.", col=tokens[mode_i].col, cwe="CWE-250")
                         st_i = _find_obj_prop(tokens, i, end_b, "service_tier")
                         if st_i is not None and st_i < end_b:
                             st_v = _resolve_str_tok(tokens[st_i], str_env)
@@ -416,7 +438,6 @@ def scan_clike_source(
                     if val_n is not None and val_n > CONTEXT_CLIFF_TOKEN_THRESHOLD:
                         emit("APF007", Severity.WARNING, Category.MIGRATION, f"{tok_k}={val_n:,} exceeds 272,000-token pricing cliff.", tokens[tk_i].line, "Compact context below 272,000 tokens.", col=tokens[tk_i].col)
 
-        # Function-scoped intra-procedural taint checks (TS/JS, Go, Rust)
         if tok.kind == "IDENT" and tok.value in ("function", "func", "fn"):
             params = _extract_fn_params(tokens, i + 1, lang)
             b_idx = i + 1
@@ -430,12 +451,12 @@ def scan_clike_source(
                 continue
             for m in range(b_idx + 1, b_end):
                 mt = tokens[m]
-                # Propagate simple `x = tainted` / `x := tainted`
                 if mt.kind == "IDENT" and m + 2 < b_end and tokens[m + 1].value in ("=", ":="):
                     rhs = tokens[m + 2]
                     if rhs.kind == "IDENT" and rhs.value in tainted_vars:
                         tainted_vars[mt.value] = tainted_vars[rhs.value]
-                # Detect dangerous sinks across TS/JS, Go, Rust
+
+                # Direct intra-procedural sinks
                 if lang == "js" and mt.value in ("exec", "execSync", "spawnSync") and m + 2 < b_end and tokens[m + 1].value == "(":
                     arg_end = _match_paren_end(tokens, m + 1)
                     for a in range(m + 2, arg_end):
@@ -486,7 +507,38 @@ def scan_clike_source(
                             emit("APF201", Severity.ERROR, Category.SECURITY, "Tainted input reaches Command::new.", mt.line, "Allowlist command executables and validate args.", col=mt.col, cwe="CWE-78", taint_hops=hops)
                             break
 
-    # Detect TS/JS missing fetch timeout (simple check: fetch( without signal)
+                # Cross-file / inter-procedural taint sinks from ProjectSymbolGraph
+                if mt.kind == "IDENT" and mt.value in summaries and m + 1 < b_end and tokens[m + 1].value == "(":
+                    cal_sum = summaries[mt.value]
+                    arg_end = _match_paren_end(tokens, m + 1)
+                    groups = _split_arg_groups(tokens, m + 1, arg_end)
+                    for p_idx, rule_id, sink_line, sink_label in cal_sum.sink_rules_by_param:
+                        if p_idx >= len(groups):
+                            continue
+                        if rule_id == "APF204" and has_ssrf_guard_file:
+                            continue
+                        for a_tok in groups[p_idx]:
+                            if a_tok.kind == "IDENT" and a_tok.value in tainted_vars:
+                                cf_hops: tuple[TaintHop, ...] = (
+                                    tainted_vars[a_tok.value],
+                                    TaintHop(file_label, mt.line, f"{mt.value}()", "call"),
+                                    TaintHop(cal_sum.file_path, sink_line, sink_label, "sink"),
+                                )
+                                cwe = {"APF201": "CWE-78", "APF202": "CWE-94", "APF203": "CWE-22", "APF204": "CWE-918"}.get(rule_id)
+                                emit(
+                                    rule_id,
+                                    Severity.ERROR,
+                                    Category.SECURITY,
+                                    f"Cross-file taint flows via '{mt.value}()' into '{sink_label}'.",
+                                    mt.line,
+                                    f"Sanitize argument before calling '{mt.value}()' or validate inside callee.",
+                                    col=mt.col,
+                                    cwe=cwe,
+                                    conf="high",
+                                    taint_hops=cf_hops,
+                                )
+                                break
+
     if lang == "js" and "fetch(" in raw_src and "signal" not in raw_src and "abortsignal" not in raw_low:
         for tok in tokens:
             if tok.kind == "IDENT" and tok.value == "fetch":

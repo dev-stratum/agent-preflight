@@ -15,15 +15,17 @@ EU_RESIDENCY_FAST_DEPRECATION = "2027-01-11"
 # Tuple schema: (sunset_iso_date, recommended_replacement, extra_note)
 MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     # OpenAI 2025-2026 shutdowns
-    "gpt-4.5-preview": ("2025-07-14", "gpt-5.4", "Removed from the API."),
-    "o1-preview": ("2025-07-28", "gpt-6.1-sol", "Removed from the API."),
-    "o1-mini": ("2025-07-28", "gpt-5.4-mini", "Removed from the API."),
+    "gpt-4.5-preview": ("2025-07-14", "gpt-6.2-astra", "Removed from the API."),
+    "o1-preview": ("2025-07-28", "gpt-6.2-sol", "Removed from the API."),
+    "o1-mini": ("2025-07-28", "gpt-6-luna", "Removed from the API."),
     "gpt-4o-realtime-preview-2024-10-01": ("2025-10-10", "gpt-realtime-2.1", "Removed from the API."),
     "codex-mini-latest": ("2026-02-12", "gpt-6.2-sol", "Removed from the API."),
     "chatgpt-4o-latest": ("2026-02-17", "gpt-6.2-astra", "Removed from the API."),
     "gpt-4-turbo-preview": ("2026-03-26", "gpt-6.2-astra", "Removed from the API."),
     "gpt-4-0125-preview": ("2026-03-26", "gpt-6.2-astra", "Removed from the API."),
     "gpt-4-1106-preview": ("2026-03-26", "gpt-6.2-astra", "Removed from the API."),
+    "dall-e-2": ("2026-05-12", "gpt-image-2.1", "Shut down May 12, 2026."),
+    "dall-e-3": ("2026-05-12", "gpt-image-2.1", "Shut down May 12, 2026."),
     "gpt-5-codex": ("2026-07-23", "gpt-6.2-sol", "Shut down July 23, 2026."),
     "gpt-5.1-codex": ("2026-07-23", "gpt-6.2-sol", "Shut down July 23, 2026."),
     "gpt-5.1-codex-mini": ("2026-07-23", "gpt-6.2-sol", "Shut down July 23, 2026."),
@@ -58,7 +60,7 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "chatgpt-image-latest": ("2026-12-01", "gpt-image-2.1", "Shut down Dec 1, 2026."),
     "o3": ("2026-12-11", "gpt-6.2-sol", "Shut down Dec 11, 2026."),
     "o3-pro": ("2026-12-11", "gpt-6.3-astra", "Shut down Dec 11, 2026."),
-    "gpt-5": ("2026-12-11", "gpt-6.2-astra", "Shut down Dec 11, 2026."),
+    "gpt-5": ("2026-12-11", "gpt-6.2-sol", "Shut down Dec 11, 2026."),
     "gpt-5-pro": ("2026-12-11", "gpt-6.3-astra", "Shut down Dec 11, 2026."),
     "gpt-5-mini": ("2026-12-11", "gpt-6-luna", "Shut down Dec 11, 2026."),
     "gpt-5-nano": ("2026-12-11", "gpt-6-luna", "Shut down Dec 11, 2026."),
@@ -105,6 +107,18 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "claude-sonnet-4-5-20250929": ("2026-11-30", "claude-sonnet-5-5", "Retired Nov 30, 2026."),
     "claude-opus-4-5": ("2027-01-22", "claude-opus-5-5", "Deprecated Nov 23, 2026; retires Jan 22, 2027."),
     "claude-opus-4-5-20251101": ("2027-01-22", "claude-opus-5-5", "Deprecated Nov 23, 2026; retires Jan 22, 2027."),
+}
+
+# Only applied when codemod is explicitly invoked with --allow-model-migrations.
+SAFE_AUTO_MODEL_MIGRATIONS: dict[str, str] = {
+    "gpt-4o": "gpt-6.2-astra",
+    "gpt-4o-mini": "gpt-6-luna",
+    "gpt-4.1": "gpt-6.2-astra",
+    "gpt-4.1-mini": "gpt-6-luna",
+    "claude-sonnet-4-5": "claude-sonnet-5-5",
+    "claude-sonnet-4-5-20250929": "claude-sonnet-5-5",
+    "claude-opus-4-5": "claude-opus-5-5",
+    "claude-opus-4-5-20251101": "claude-opus-5-5",
 }
 
 RETIRED_API_ENDPOINTS: dict[str, tuple[str, str]] = {
@@ -180,6 +194,7 @@ RULE_TABLE_NAME_HINTS: tuple[str, ...] = (
     "MODEL_CATALOG",
     "MODEL_MAP",
     "MODEL_TABLE",
+    "MODEL_MIGRATION",
     "RULE_TABLE",
     "RULES",
     "SCHEMA_",
@@ -191,12 +206,27 @@ RULE_TABLE_NAME_HINTS: tuple[str, ...] = (
 )
 
 _SNAPSHOT_SUFFIX_RE = re.compile(r"^-(?:20\d{2}|[01]\d{3})(?:-\d{2}-\d{2}|-\d{2}|[a-z0-9-]*)$")
+_KNOWN_MODEL_PREFIXES: tuple[str, ...] = (
+    "gpt-",
+    "o1",
+    "o3",
+    "o4",
+    "claude-",
+    "dall-e-",
+    "tts-1",
+    "whisper-1",
+    "codex-mini",
+    "computer-use-preview",
+    "chatgpt-",
+    "babbage-002",
+    "davinci-002",
+)
 
 RULES: dict[str, RuleMetadata] = {
     "APF001": RuleMetadata(
         rule_id="APF001",
         name="retired-model-or-endpoint",
-        short_description="Retired or deprecated OpenAI/Anthropic model ID or API endpoint.",
+        short_description="Retired or deprecated OpenAI/Anthropic model ID (incl. ft: fine-tunes, dall-e-2/3) or API endpoint.",
         category=Category.MIGRATION,
         default_severity=Severity.ERROR,
         confidence="high",
@@ -252,7 +282,7 @@ RULES: dict[str, RuleMetadata] = {
     "APF008": RuleMetadata(
         rule_id="APF008",
         name="unsafe-agent-sdk-sandbox",
-        short_description="OpenAI Agents SDK / codex_tool / SandboxAgent Manifest lacks bounded workspace permissions.",
+        short_description="OpenAI Agents SDK / codex_tool / SandboxAgent Manifest / GPT-6.3 persistent mode lacks bounds.",
         category=Category.SECURITY,
         default_severity=Severity.WARNING,
         cwe_id="CWE-250",
@@ -394,9 +424,36 @@ RULES: dict[str, RuleMetadata] = {
 }
 
 
+def extract_finetune_base_model(model_name: str) -> str | None:
+    """Extract the base model from an OpenAI fine-tune ID (`ft:<base>:<org>:<name>:<id>`)."""
+    raw = model_name.strip()
+    if not raw.lower().startswith("ft:"):
+        return None
+    parts = raw.split(":")
+    if len(parts) < 2 or not parts[1].strip():
+        return None
+    return parts[1].strip().lower()
+
+
 def is_anthropic_model(model_name: str) -> bool:
     """Return True when the model identifier belongs to Anthropic Claude."""
     return model_name.strip().lower().startswith("claude-")
+
+
+def infer_model_provider(model_name: str) -> str:
+    """Classify a model ID as 'anthropic', 'openai', or 'unknown'."""
+    norm = model_name.strip().lower()
+    base = extract_finetune_base_model(norm) or norm
+    if base.startswith("claude-"):
+        return "anthropic"
+    if any(base.startswith(pfx) for pfx in _KNOWN_MODEL_PREFIXES):
+        return "openai"
+    return "unknown"
+
+
+def is_known_model_id(model_name: str) -> bool:
+    """Return True when a string looks like a tracked OpenAI or Anthropic model ID."""
+    return infer_model_provider(model_name) != "unknown"
 
 
 def is_rule_table_name(target_name: str) -> bool:
@@ -432,15 +489,17 @@ def match_retired_model(
     extra_retirements: dict[str, tuple[str, str, str]] | None = None,
     reference_date: date | None = None,
 ) -> tuple[str, str, str, str, Severity, int] | None:
-    """Return (matched_key, sunset_iso, replacement, note, status, severity, delta) or None.
+    """Return (matched_key, sunset_iso, status, replacement_with_note, severity, days_remaining) or None.
 
-    Uses exact match first, then longest snapshot-dated prefix match to prevent
-    false positives such as matching `gpt-4.1` against `gpt-4` or `claude-opus-4-6`
-    against `claude-opus-4`.
+    Automatically resolves OpenAI `ft:<base>:<org>:<name>:<id>` fine-tuned IDs
+    to their base model's shutdown date.
     """
-    norm = model_name.strip().lower()
-    if not norm:
+    norm_orig = model_name.strip().lower()
+    if not norm_orig:
         return None
+    ft_base = extract_finetune_base_model(norm_orig)
+    norm = ft_base if ft_base is not None else norm_orig
+
     table: dict[str, tuple[str, str, str]] = dict(MODEL_RETIREMENTS)
     if extra_retirements:
         for k, val in extra_retirements.items():
@@ -460,7 +519,8 @@ def match_retired_model(
         return None
     sunset_iso, replacement, note = hit
     status, sev, delta_days = resolve_retirement_status(sunset_iso, reference_date)
-    return (matched_key, sunset_iso, status, f"{replacement} ({note})", sev, delta_days)
+    ft_prefix = f"fine-tuned base '{ft_base}': " if ft_base is not None else ""
+    return (matched_key, sunset_iso, status, f"{replacement} ({ft_prefix}{note})", sev, delta_days)
 
 
 def is_prefill_disallowed_claude(model_name: str) -> bool:
@@ -470,8 +530,11 @@ def is_prefill_disallowed_claude(model_name: str) -> bool:
 
 
 def normalize_model_key(model_name: str) -> str:
-    """Strip optional snapshot date suffix from a model string."""
+    """Strip optional `ft:` wrapper and snapshot date suffix from a model string."""
     norm = model_name.strip().lower()
+    ft_base = extract_finetune_base_model(norm)
+    if ft_base is not None:
+        norm = ft_base
     for base in sorted(
         GPT62_PLUS_MODELS | RESPONSES_ONLY_TOOL_MODELS | NO_NONE_REASONING_MODELS | EU_RESIDENCY_TIER_MODELS | {GPT6_LUNA_MODEL},
         key=len,
