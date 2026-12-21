@@ -16,7 +16,7 @@ Zero runtime dependencies (`dependencies = []`, Python 3.10+ stdlib only), zero 
 
 | Range | Focus |
 | :--- | :--- |
-| `APF001`–`APF009` | Date-aware OpenAI (2025–2027, incl. `dall-e-2`/`3`, `ft:<base>:...` fine-tunes, `gpt-6.3-astra`, `gpt-6.2-*`, Dec 11 `o3`/`gpt-5` shutdowns, Jan 14 `gpt-4o`/`gpt-4.1`, Jun 1 `gpt-realtime-2`/`gpt-live-1` → `gpt-live-1.2`) and Anthropic (`claude-sonnet-4-5` retired Nov 30, `claude-opus-4-5` Jan 22, API `2026-10-21` removal of `temperature`/`top_p`/`top_k`, assistant prefill, `output_format` → `output_config.format`), GPT-6.2/6.3 uncached `instructions` cache trap, `ultrafast` 3x→6x cliff (`2027-03-01`), >272K context cliff, `gpt-6.3-astra` persistent-mode bounds, Agents SDK / `codex_tool` / `claude-agent-sdk` sandboxing |
+| `APF001`–`APF009` | Date-aware OpenAI (2025–2027, incl. `dall-e-2`/`3`, `ft:<base>:...` fine-tunes, `gpt-6.3-astra`, `gpt-6.2-cyber`, `gpt-6.2-*`, Dec 11 `o3`/`gpt-5` shutdowns, Jan 14 `gpt-4o`/`gpt-4.1`, Jun 1 `gpt-realtime-2`/`gpt-live-1` → `gpt-live-1.2`) and Anthropic (`claude-sonnet-4-5` retired Nov 30, `claude-opus-4-5` Jan 22 → `claude-opus-5-6`/`claude-sonnet-5-6`, `claude-fable-5-2`, `claude-haiku-5-5` 100K 5x cliff, always-on thinking, stale beta headers, API `2026-10-21` removal of `temperature`/`top_p`/`top_k`, assistant prefill, `output_format` → `output_config.format`), GPT-6.2/6.3 uncached `instructions` cache trap, `ultrafast` 3x→6x cliff (`2027-03-01`), >272K context cliff, `gpt-6.3-astra` persistent-mode bounds, Agents SDK / `codex_tool` / `claude-agent-sdk` sandboxing |
 | `APF101`–`APF104` | Missing/caller-outliving HTTP timeouts, swallowed exceptions/errors, non-abstract stubs, unbounded agent loops, and Rust `.unwrap()`/`.expect()` outside `#[cfg(test)]` |
 | `APF201`–`APF204` | Polyglot cross-file & intra-procedural taint analysis (Python, TS/JS, Go, Rust) + Java/C# command sinks for CWE-78 command injection, CWE-94/89 eval/SQLi, CWE-22 path traversal, and CWE-918 SSRF with multi-file SARIF `codeFlows` |
 | `APF301`–`APF308` | Unpinned `npx`/`uvx` MCP servers, hardcoded secrets (`sk-`, `sk-ant-`, `ghp_`, `AKIA`), over-broad roots & STDIO shell wrappers, GitHub Actions `pull_request_target`/script injection/mutable refs, Skill/AGENTS/CLAUDE.md prompt injection & hidden Unicode, **MCP `2026-07-28`** stateless/OAuth compliance, **coding-agent state & Skill shield** (`APF307`: `.claude/settings.local.json` inline secrets, wildcard `Bash(*)` / missing `deny` rules, hidden HTML comments `<!-- ... -->`, **Unicode Tag smuggling `U+E0000`–`U+E007F`**, risky YAML frontmatter `allowed-tools`), and **Skill scripts / Dockerfiles** (`APF308`: `curl \| sh`, `eval "$var"`, `USER root`, leaked `ENV` keys, unpinned `:latest`) |
@@ -43,13 +43,13 @@ All 4 runtimes ship clean, tested, zero-external-dependency implementations of *
 ## Installation
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.0
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.1
 ```
 
 Or run as a GitHub Composite Action:
 
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.5.0
+- uses: dev-stratum/agent-preflight@v0.5.1
   with:
     paths: "."
     format: "sarif"

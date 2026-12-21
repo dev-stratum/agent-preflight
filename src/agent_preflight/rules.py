@@ -12,6 +12,7 @@ ULTRAFAST_DOUBLING_DATE = "2027-03-01"
 FINE_TUNE_SELF_SERVE_CUTOFF = "2026-12-15"
 EU_RESIDENCY_FAST_DEPRECATION = "2027-01-11"
 INTEL_MAC_CODEX_SUNSET = "2027-01-15"
+CLAUDE_HAIKU_55_CLIFF_THRESHOLD = 100_000
 
 # Tuple schema: (sunset_iso_date, recommended_replacement, extra_note)
 MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
@@ -55,14 +56,14 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "o3-mini": ("2026-10-23", "gpt-6-luna", "Shut down Oct 23, 2026."),
     "o4-mini": ("2026-10-23", "gpt-6-luna", "Shut down Oct 23, 2026."),
     "gpt-image-1": ("2026-10-23", "gpt-image-2.1", "Shut down Oct 23, 2026."),
-    "gpt-image-1-mini": ("2026-12-01", "gpt-image-2.1", "Shut down Dec 1, 2026."),
-    "gpt-image-1.5": ("2026-12-01", "gpt-image-2.1", "Shut down Dec 1, 2026."),
-    "chatgpt-image-latest": ("2026-12-01", "gpt-image-2.1", "Shut down Dec 1, 2026."),
+    "gpt-image-1-mini": ("2026-12-01", "gpt-image-2.5-sunburst", "Shut down Dec 1, 2026."),
+    "gpt-image-1.5": ("2026-12-01", "gpt-image-2.5-sunburst", "Shut down Dec 1, 2026."),
+    "chatgpt-image-latest": ("2026-12-01", "gpt-image-2.5-sunburst", "Shut down Dec 1, 2026."),
     "o3": ("2026-12-11", "gpt-6.2-sol", "Shut down Dec 11, 2026."),
-    "o3-pro": ("2026-12-11", "gpt-6.3-astra", "Shut down Dec 11, 2026."),
+    "o3-pro": ("2026-12-11", "gpt-6.2-sol", "Shut down Dec 11, 2026; use reasoning.mode='pro'."),
     "gpt-5": ("2026-12-11", "gpt-6.2-sol", "Shut down Dec 11, 2026."),
-    "gpt-5-pro": ("2026-12-11", "gpt-6.3-astra", "Shut down Dec 11, 2026."),
-    "gpt-5-mini": ("2026-12-11", "gpt-6-luna", "Shut down Dec 11, 2026."),
+    "gpt-5-pro": ("2026-12-11", "gpt-6.2-sol", "Shut down Dec 11, 2026; use reasoning.mode='pro'."),
+    "gpt-5-mini": ("2026-12-11", "gpt-6.1-terra", "Shut down Dec 11, 2026."),
     "gpt-5-nano": ("2026-12-11", "gpt-6-luna", "Shut down Dec 11, 2026."),
     "tts-1": ("2027-01-06", "gpt-realtime-2.1-mini", "Not a drop-in rename: replacement requires Realtime API."),
     "tts-1-hd": ("2027-01-06", "gpt-realtime-2.1", "Not a drop-in rename: replacement requires Realtime API."),
@@ -73,12 +74,12 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "gpt-4.1-mini": ("2027-01-14", "gpt-6-luna", "Note: gpt-6-luna does not support fine-tuning."),
     "gpt-realtime": ("2027-01-20", "gpt-realtime-2.1", "Migrate to Realtime 2.1."),
     "gpt-4o-realtime-preview": ("2027-01-20", "gpt-realtime-2.1", "Migrate to Realtime 2.1."),
-    "gpt-audio": ("2027-01-20", "gpt-live-1.2", "Migrate to Live 1.2."),
+    "gpt-audio": ("2027-01-20", "gpt-audio-1.5", "Migrate to gpt-audio-1.5 (or gpt-live-1.2 for full-duplex)."),
     "gpt-5.5-cyber-preview": ("2027-02-01", "gpt-6.3-astra", "Preview retires Feb 1, 2027."),
     "gpt-image-2": ("2027-02-10", "gpt-image-2.1", "Retires Feb 10, 2027."),
-    "whisper-1": ("2027-02-26", "gpt-live-1.2", "Audio transcription model retires Feb 26, 2027."),
-    "gpt-4o-transcribe": ("2027-02-26", "gpt-live-1.2", "Audio transcription model retires Feb 26, 2027."),
-    "gpt-4o-mini-transcribe": ("2027-02-26", "gpt-live-1.2", "Audio transcription model retires Feb 26, 2027."),
+    "whisper-1": ("2027-02-26", "gpt-live-transcribe", "Audio transcription retires Feb 26, 2027; migrate to gpt-live-transcribe or gpt-transcribe."),
+    "gpt-4o-transcribe": ("2027-02-26", "gpt-live-transcribe", "Audio transcription retires Feb 26, 2027; migrate to gpt-live-transcribe or gpt-transcribe."),
+    "gpt-4o-mini-transcribe": ("2027-02-26", "gpt-transcribe", "Audio transcription retires Feb 26, 2027; migrate to gpt-transcribe."),
     "gpt-5.1": ("2027-04-01", "gpt-6.2-astra", "Retires Apr 1, 2027."),
     "gpt-5.3-codex": ("2027-04-01", "gpt-6.2-sol", "Retires Apr 1, 2027."),
     "gpt-5.4-nano": ("2027-04-01", "gpt-6-luna", "Retires Apr 1, 2027."),
@@ -101,10 +102,10 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "claude-sonnet-4-20250514": ("2026-06-15", "claude-sonnet-5-5", "Retired Jun 15, 2026."),
     "claude-opus-4-1": ("2026-08-05", "claude-opus-5-5", "Retired Aug 5, 2026."),
     "claude-opus-4-1-20250805": ("2026-08-05", "claude-opus-5-5", "Retired Aug 5, 2026."),
-    "claude-sonnet-4-5": ("2026-11-30", "claude-sonnet-5-5", "Retired Nov 30, 2026."),
-    "claude-sonnet-4-5-20250929": ("2026-11-30", "claude-sonnet-5-5", "Retired Nov 30, 2026."),
-    "claude-opus-4-5": ("2027-01-22", "claude-opus-5-5", "Deprecated Nov 23, 2026; retires Jan 22, 2027."),
-    "claude-opus-4-5-20251101": ("2027-01-22", "claude-opus-5-5", "Deprecated Nov 23, 2026; retires Jan 22, 2027."),
+    "claude-sonnet-4-5": ("2026-11-30", "claude-sonnet-5-6", "Retired Nov 30, 2026 on Anthropic-operated platforms (deprecated on Bedrock)."),
+    "claude-sonnet-4-5-20250929": ("2026-11-30", "claude-sonnet-5-6", "Retired Nov 30, 2026 on Anthropic-operated platforms (deprecated on Bedrock)."),
+    "claude-opus-4-5": ("2027-01-22", "claude-opus-5-6", "Deprecated Nov 23, 2026; retires Jan 22, 2027 (note: Opus 5.6 requires 30-day retention unless ZDR-eligible; use claude-opus-5-5 for stricter ZDR)."),
+    "claude-opus-4-5-20251101": ("2027-01-22", "claude-opus-5-6", "Deprecated Nov 23, 2026; retires Jan 22, 2027 (note: Opus 5.6 requires 30-day retention unless ZDR-eligible; use claude-opus-5-5 for stricter ZDR)."),
 }
 
 SAFE_AUTO_MODEL_MIGRATIONS: dict[str, str] = {
@@ -117,6 +118,16 @@ SAFE_AUTO_MODEL_MIGRATIONS: dict[str, str] = {
     "claude-opus-4-5": "claude-opus-5-5",
     "claude-opus-4-5-20251101": "claude-opus-5-5",
 }
+
+DEPRECATED_ANTHROPIC_BETAS: dict[str, str] = {
+    "files-api-2025-04-14": "Files API left beta on 2026-08-19; remove this anthropic-beta header.",
+    "skills-2025-10-02": "Skills API left beta on 2026-08-19; remove this anthropic-beta header.",
+}
+
+ALWAYS_ON_THINKING_CLAUDE_PREFIXES: tuple[str, ...] = (
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+)
 
 RETIRED_API_ENDPOINTS: dict[str, tuple[str, str]] = {
     "/v1/assistants": ("2026-08-26", "Migrate to the Responses API."),
@@ -343,6 +354,12 @@ def match_retired_model(
     status, sev, delta_days = resolve_retirement_status(sunset_iso, reference_date)
     ft_prefix = f"fine-tuned base '{ft_base}': " if ft_base is not None else ""
     return (matched_key, sunset_iso, status, f"{replacement} ({ft_prefix}{note})", sev, delta_days)
+
+
+def is_always_on_thinking_claude(model_name: str) -> bool:
+    """Return True for Claude models where thinking cannot be disabled."""
+    norm = model_name.strip().lower()
+    return any(norm.startswith(prefix) for prefix in ALWAYS_ON_THINKING_CLAUDE_PREFIXES)
 
 
 def is_prefill_disallowed_claude(model_name: str) -> bool:

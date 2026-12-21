@@ -42,13 +42,16 @@ from agent_preflight.report_diff import (
     format_report_diff_markdown,
 )
 from agent_preflight.rules import (
+    CLAUDE_HAIKU_55_CLIFF_THRESHOLD,
     CONTEXT_CLIFF_TOKEN_THRESHOLD,
+    DEPRECATED_ANTHROPIC_BETAS,
     RULES,
     SAFE_AUTO_MODEL_MIGRATIONS,
     ULTRAFAST_DOUBLING_DATE,
     extract_finetune_base_model,
     has_unicode_tag_smuggling,
     infer_model_provider,
+    is_always_on_thinking_claude,
     is_anthropic_model,
     resolve_retirement_status,
 )
@@ -86,7 +89,9 @@ __version__ = TOOL_VERSION
 __all__ = [
     "CODEX_CSV_HEADERS",
     "CODEX_FINDINGS_SCHEMA_URL",
+    "CLAUDE_HAIKU_55_CLIFF_THRESHOLD",
     "CONTEXT_CLIFF_TOKEN_THRESHOLD",
+    "DEPRECATED_ANTHROPIC_BETAS",
     "Category",
     "CodemodPatch",
     "DEFAULT_LOCKFILE_NAME",
@@ -133,6 +138,7 @@ __all__ = [
     "guard_tool_stream",
     "has_unicode_tag_smuggling",
     "infer_model_provider",
+    "is_always_on_thinking_claude",
     "is_anthropic_model",
     "is_extra_lang_target",
     "is_lockable_agent_file",

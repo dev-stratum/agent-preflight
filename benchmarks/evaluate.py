@@ -27,7 +27,7 @@ EXPECTED_VULNERABLE_RULES: dict[str, set[str]] = {
         "APF201", "APF202", "APF203", "APF204",
         "APF301", "APF302", "APF303",
     },
-    "finetune_dalle_persistent.py": {"APF001", "APF008"},
+    "finetune_dalle_persistent.py": {"APF001", "APF003", "APF008"},
     "anthropic_api_breaks.py": {"APF001", "APF003", "APF004", "APF009"},
     "mcp_oauth_client.py": {"APF306"},
     "cross_file_sink.py": set(),

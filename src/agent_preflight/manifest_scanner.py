@@ -154,6 +154,23 @@ def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
     if not isinstance(parsed, dict):
         return out
     raw_lines = raw_src.splitlines()
+    env_map = parsed.get("env")
+    if isinstance(env_map, dict):
+        opt_out = env_map.get("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR")
+        if str(opt_out).strip().lower() in ("1", "true", "yes"):
+            out.append(Finding(
+                rule_id="APF307",
+                severity=Severity.WARNING,
+                category=Category.SECURITY,
+                message="CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1 disables fail-closed safeguards in headless runs.",
+                file_path=file_label,
+                line=_line_of_substr(raw_lines, "CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", 1),
+                snippet="fail-open unchecked-actions opt-out (enabled)",
+                remediation="Remove this opt-out so headless agent runs fail closed.",
+                cwe_id="CWE-276",
+                confidence="high",
+                reachability="config",
+            ))
     perms = parsed.get("permissions")
     if not isinstance(perms, dict):
         return out
@@ -639,6 +656,23 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
             reachability="config",
         ))
 
+    top_env = doc.data.get("env")
+    if isinstance(top_env, dict):
+        opt_out_top = top_env.get("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR")
+        if opt_out_top is True or str(opt_out_top).strip().lower() in ("1", "true", "yes"):
+            out.append(Finding(
+                rule_id="APF307",
+                severity=Severity.WARNING,
+                category=Category.SECURITY,
+                message="Workflow sets CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1, disabling fail-closed checks.",
+                file_path=file_label,
+                line=_line_of_substr(raw_lines, "CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", 1),
+                snippet="fail-open unchecked-actions opt-out (enabled)",
+                remediation="Remove this opt-out from workflow env.",
+                cwe_id="CWE-276",
+                confidence="high",
+                reachability="config",
+            ))
     jobs_val = doc.data.get("jobs")
     if not isinstance(jobs_val, dict):
         return out

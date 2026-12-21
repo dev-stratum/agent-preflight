@@ -9,7 +9,9 @@ from datetime import date, datetime, timezone
 from agent_preflight.clike_lexer import CLikeToken, tokenize_clike
 from agent_preflight.models import Category, Finding, FunctionSummary, Severity, TaintHop
 from agent_preflight.rules import (
+    CLAUDE_HAIKU_55_CLIFF_THRESHOLD,
     CONTEXT_CLIFF_TOKEN_THRESHOLD,
+    DEPRECATED_ANTHROPIC_BETAS,
     GPT6_LUNA_MODEL,
     GPT62_PLUS_MODELS,
     GPT62_UNSUPPORTED_PARAMS,
@@ -20,6 +22,7 @@ from agent_preflight.rules import (
     RETIRED_API_ENDPOINTS,
     ULTRAFAST_DOUBLING_DATE,
     has_unicode_tag_smuggling,
+    is_always_on_thinking_claude,
     is_anthropic_model,
     match_retired_model,
     normalize_model_key,
@@ -331,6 +334,9 @@ def scan_clike_source(
                 emit("APF306", Severity.WARNING, Category.SECURITY, "MCP requestState referenced without HMAC integrity check.", tok.line, "Verify requestState with constant-time HMAC.", col=tok.col, cwe="CWE-345", conf="medium")
             if sval.lower().rstrip("/").endswith("/sse") and "mcp" in raw_low:
                 emit("APF306", Severity.WARNING, Category.SECURITY, "Legacy HTTP+SSE MCP endpoint deprecated in MCP 2026-07-28.", tok.line, "Migrate to stateless Streamable HTTP.", col=tok.col, cwe="CWE-345")
+            beta_msg = DEPRECATED_ANTHROPIC_BETAS.get(sval.strip().lower())
+            if not prev_is_cmp and beta_msg is not None:
+                emit("APF009", Severity.WARNING, Category.MIGRATION, f"Stale anthropic-beta header '{sval.strip()}': {beta_msg}", tok.line, beta_msg, col=tok.col)
 
         if lang == "rs" and tok.kind == "PUNCT" and tok.value == "." and i + 2 < len(tokens):
             meth = tokens[i + 1]
@@ -431,6 +437,8 @@ def scan_clike_source(
                                 if mv == "pro":
                                     emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra removed reasoning.mode='pro'.", tokens[mode_i].line, "Remove mode: 'pro' or switch to 'standard'.", col=tokens[mode_i].col)
                                 elif mv == "persistent":
+                                    if _find_obj_prop(tokens, r_i, r_end, "effort") is not None or _find_obj_prop(tokens, i, end_b, "reasoning_effort") is not None:
+                                        emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra persistent reasoning requires effort / reasoning_effort to be unset.", tokens[mode_i].line, "Remove effort / reasoning_effort when mode='persistent'.", col=tokens[mode_i].col)
                                     has_bounds = any(_find_obj_prop(tokens, i, end_b, bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
                                     if not has_bounds:
                                         emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits turn/time/approval bounds.", tokens[mode_i].line, "Add explicit max_turns/timeout/approval_policy.", col=tokens[mode_i].col, cwe="CWE-250")
@@ -462,6 +470,20 @@ def scan_clike_source(
                             rp_i = _find_obj_prop(tokens, i, end_b, rem_p)
                             if rp_i is not None:
                                 emit("APF009", Severity.ERROR, Category.MIGRATION, f"Anthropic API 2026-10-21 removes '{rem_p}' (HTTP 400).", tokens[rp_i].line, f"Remove '{rem_p}'.", col=tokens[rp_i].col)
+                        if is_always_on_thinking_claude(model_val):
+                            th_i = _find_obj_prop(tokens, i, end_b, "thinking")
+                            if th_i is not None and th_i < end_b and tokens[th_i].value == "{":
+                                th_end = _match_brace_end(tokens, th_i)
+                                tt_i = _find_obj_prop(tokens, th_i, th_end, "type")
+                                if tt_i is not None and tt_i < th_end and _resolve_str_tok(tokens[tt_i], str_env) == "disabled":
+                                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"Thinking is always on for '{model_val}'; thinking.type='disabled' fails.", tokens[tt_i].line, "Remove thinking: { type: 'disabled' }.", col=tokens[tt_i].col)
+                        for tok_k in ("max_input_tokens", "context_window", "max_tokens"):
+                            tk_h = _find_obj_prop(tokens, i, end_b, tok_k)
+                            if tk_h is not None and tk_h < end_b and model_norm.startswith("claude-haiku-5-5"):
+                                raw_h = tokens[tk_h].value.replace("_", "")
+                                val_h = int(raw_h) if tokens[tk_h].kind == "NUM" and raw_h.isdigit() else num_env.get(tokens[tk_h].value)
+                                if val_h is not None and val_h > CLAUDE_HAIKU_55_CLIFF_THRESHOLD:
+                                    emit("APF007", Severity.WARNING, Category.MIGRATION, f"claude-haiku-5-5 {tok_k}={val_h:,} exceeds 100,000-token tier (5x pricing jump).", tokens[tk_h].line, "Compact context below 100,000 tokens.", col=tokens[tk_h].col)
 
             for tok_k in ("max_input_tokens", "context_window", "max_output_tokens", "max_tokens"):
                 tk_i = _find_obj_prop(tokens, i, end_b, tok_k)

@@ -2,6 +2,20 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.1] - 2026-12-21
+
+### Fixed
+- Updated official OpenAI retirement replacements (`gpt-5-pro`/`o3-pro` → `gpt-6.2-sol` with `reasoning.mode='pro'`, `gpt-5-mini` → `gpt-6.1-terra`, `gpt-audio` → `gpt-audio-1.5`, `whisper-1`/`gpt-4o-transcribe` → `gpt-live-transcribe`, `gpt-4o-mini-transcribe` → `gpt-transcribe`, `gpt-image-1-mini`/`1.5`/`chatgpt-image-latest` → `gpt-image-2.5-sunburst`).
+- Updated official Anthropic retirement replacements (`claude-sonnet-4-5` → `claude-sonnet-5-6`, `claude-opus-4-5` → `claude-opus-5-6` with 30-day retention / ZDR note).
+- Moved `macos-latest` Action smoke test into a dedicated `action-smoke-macos` job (`push: tags: ["v*"]` and `workflow_dispatch`, `timeout-minutes: 10`) so GitHub's Dec 2026 macOS runner queue shortage stops randomly flaking routine `main` pushes while still verifying macOS on every release.
+
+### Added
+- **Claude Opus 5.6 / Sonnet 5.6 always-on thinking check (`APF009`)**: Flags `thinking={"type": "disabled"}` (and JS/TS `thinking: { type: "disabled" }`) on `claude-opus-5-6` and `claude-sonnet-5-6`.
+- **`gpt-6.3-astra` persistent-mode conflict check (`APF003`)**: Flags setting `reasoning_effort` or `reasoning.effort` when `reasoning.mode="persistent"`.
+- **`claude-haiku-5-5` 100K-token 5x pricing cliff (`APF007`)**: Warns when token budgets exceed 100,000 tokens (`$0.10/$0.50` → `$0.50/$2.50` per MTok).
+- **Stale `anthropic-beta` header detection (`APF009`)**: Flags `files-api-2025-04-14` and `skills-2025-10-02` (left beta Aug 19, 2026).
+- **Claude Code fail-open opt-out (`APF307`)**: Flags `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1` in `.claude/settings*.json`, GitHub Actions workflows, shell scripts, Dockerfiles, and Python code.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added

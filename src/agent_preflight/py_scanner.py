@@ -9,7 +9,9 @@ from datetime import date, datetime, timezone
 
 from agent_preflight.models import Category, Finding, FunctionSummary, Severity, TaintHop
 from agent_preflight.rules import (
+    CLAUDE_HAIKU_55_CLIFF_THRESHOLD,
     CONTEXT_CLIFF_TOKEN_THRESHOLD,
+    DEPRECATED_ANTHROPIC_BETAS,
     EU_RESIDENCY_TIER_MODELS,
     GPT6_LUNA_MODEL,
     GPT62_PLUS_MODELS,
@@ -21,6 +23,7 @@ from agent_preflight.rules import (
     RETIRED_API_ENDPOINTS,
     ULTRAFAST_DOUBLING_DATE,
     has_unicode_tag_smuggling,
+    is_always_on_thinking_claude,
     is_anthropic_model,
     is_prefill_disallowed_claude,
     is_rule_table_name,
@@ -420,6 +423,8 @@ def scan_python_source(
                 if mode_val == "pro":
                     emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra removed reasoning.mode='pro'.", call_node.lineno, "Remove mode='pro' or switch to 'standard'.")
                 elif mode_val == "persistent":
+                    if "effort" in rmap or "reasoning_effort" in merged_vals:
+                        emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra persistent reasoning requires reasoning_effort / reasoning.effort to be unset.", call_node.lineno, "Remove effort / reasoning_effort when mode='persistent'.")
                     if not any(k in merged_vals for k in ("max_turns", "max_steps", "timeout", "approval_policy")):
                         emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits max_turns, max_steps, timeout, or approval_policy bounds.", call_node.lineno, "Add explicit turn/time/approval bounds to autonomous persistent sessions.", cwe="CWE-250", conf="medium")
 
@@ -466,6 +471,8 @@ def scan_python_source(
                 n_val = _resolve_int(merged_vals[tok_kw], local_num)
                 if n_val is not None and n_val > CONTEXT_CLIFF_TOKEN_THRESHOLD:
                     emit("APF007", Severity.WARNING, Category.MIGRATION, f"{tok_kw}={n_val:,} exceeds 272,000-token pricing cliff (2x input / 1.5x output).", merged_lines.get(tok_kw, call_node.lineno), "Chunk/compact context below 272,000 tokens.")
+                elif n_val is not None and model_norm.startswith("claude-haiku-5-5") and n_val > CLAUDE_HAIKU_55_CLIFF_THRESHOLD:
+                    emit("APF007", Severity.WARNING, Category.MIGRATION, f"claude-haiku-5-5 {tok_kw}={n_val:,} exceeds 100,000-token tier (5x jump: $0.10/$0.50 -> $0.50/$2.50 per MTok).", merged_lines.get(tok_kw, call_node.lineno), "Compact input below 100,000 tokens or route long context intentionally.")
 
         if name.endswith("codex_tool"):
             if not any(k in merged_vals for k in ("sandbox", "sandbox_options", "working_directory", "cwd")):
@@ -486,7 +493,12 @@ def scan_python_source(
                 if removed_kw in merged_vals:
                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Anthropic API 2026-10-21 removes '{removed_kw}' (HTTP 400 even at default values).", merged_lines.get(removed_kw, call_node.lineno), f"Remove '{removed_kw}' from Anthropic messages.create().")
             if model_norm.startswith("claude-opus-4-8") and "speed" in merged_vals and _resolve_str(merged_vals["speed"], local_str) == "fast":
-                emit("APF009", Severity.ERROR, Category.MIGRATION, "claude-opus-4-8 speed='fast' was retired on 2026-11-30.", merged_lines.get("speed", call_node.lineno), "Remove speed='fast' or migrate to claude-opus-5-5.")
+                emit("APF009", Severity.ERROR, Category.MIGRATION, "claude-opus-4-8 speed='fast' was retired on 2026-11-30.", merged_lines.get("speed", call_node.lineno), "Remove speed='fast' or migrate to claude-opus-5-6.")
+            thinking_node = merged_vals.get("thinking")
+            if model_val is not None and is_always_on_thinking_claude(model_val) and isinstance(thinking_node, ast.Dict):
+                tmap = _dict_str_key_map(thinking_node)
+                if "type" in tmap and _resolve_str(tmap["type"], local_str) == "disabled":
+                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"Thinking is always on for '{model_val}'; thinking={{'type': 'disabled'}} fails.", merged_lines.get("thinking", call_node.lineno), "Remove thinking={'type': 'disabled'} and tune reasoning effort instead.")
             msgs_node = merged_vals.get("messages")
             if isinstance(msgs_node, ast.List) and msgs_node.elts:
                 elts = msgs_node.elts
@@ -571,6 +583,11 @@ def scan_python_source(
                     emit("APF303", Severity.ERROR, Category.SECURITY, f"Unencrypted non-loopback MCP endpoint '{sval[:80]}'.", lno, "Use HTTPS for remote MCP servers.", cwe="CWE-319")
                 if "requeststate" in sval.lower() and not has_hmac_verify:
                     emit("APF306", Severity.WARNING, Category.SECURITY, "MCP requestState referenced without HMAC/integrity verification.", lno, "Verify requestState with hmac.compare_digest before trusting it.", cwe="CWE-345", conf="medium")
+                beta_msg = DEPRECATED_ANTHROPIC_BETAS.get(sval.strip().lower())
+                if beta_msg is not None:
+                    emit("APF009", Severity.WARNING, Category.MIGRATION, f"Stale anthropic-beta header '{sval.strip()}': {beta_msg}", lno, beta_msg)
+                if re.match(r"^(?:export\s+)?claude_code_disable_unchecked_actions_error\s*=\s*['\"]?(?:1|true)['\"]?$", sval.strip(), re.IGNORECASE):
+                    emit("APF307", Severity.WARNING, Category.SECURITY, "CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1 disables fail-closed safety checks.", lno, "Remove this opt-out so headless runs fail closed.", cwe="CWE-276")
 
     check_global_strings()
     for node in ast.walk(tree):

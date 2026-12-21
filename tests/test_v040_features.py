@@ -39,13 +39,13 @@ def test_dict_unpack_early_return_and_persistent_bounds() -> None:
             client.responses.create(
                 model="gpt-6.3-astra",
                 input=[],
-                reasoning={"mode": "persistent", "effort": "low"},
+                reasoning={"mode": "persistent"},
                 max_turns=10,
             )
             client.responses.create(
                 model="gpt-6.3-astra",
                 input=[],
-                reasoning={"mode": "persistent", "effort": "low"},
+                reasoning={"mode": "persistent"},
             )
     """)
     findings, _ = scan_python_source(src, "cfg.py", reference_date=DEC_20_2026)

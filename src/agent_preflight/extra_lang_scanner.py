@@ -18,6 +18,7 @@ _PIPE_TO_SHELL_RE = re.compile(r"(?i)\b(?:curl|wget)\b[^|\n]+\|\s*(?:sudo\s+)?(?
 _SHELL_EVAL_VAR_RE = re.compile(r'(?i)\beval\s+["\']?\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?|\()')
 _SHELL_UNPINNED_RE = re.compile(r"\b(npx|uvx|pipx|bunx)\s+(?:-y\s+)?([@A-Za-z0-9_./-]+)")
 _SHELL_EXFIL_SSH_RE = re.compile(r"(?i)(?:~/\.ssh|~/\.aws|id_rsa|/etc/shadow)")
+_FAIL_OPEN_OPT_OUT_RE = re.compile(r"(?i)CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR\s*=\s*['\"]?(?:1|true)")
 _DOCKER_FROM_LATEST_RE = re.compile(r"(?i)^\s*FROM\s+(?!scratch\b)([^\s:@]+)(?::latest)?(?:\s+AS\s+\S+)?\s*$")
 _DOCKER_ENV_SECRET_RE = re.compile(r"(?i)^\s*ENV\s+(?:[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)\s*[=\s]\s*(?!\$)[^\s]{8,}")
 _DOCKER_USER_ROOT_RE = re.compile(r"(?i)^\s*USER\s+(?:root|0)(?:\s|$)")
@@ -90,6 +91,19 @@ def _scan_shell(raw_src: str, file_label: str) -> list[Finding]:
                 snippet=stripped[:120],
                 remediation="Download, verify SHA-256 checksum, then execute explicitly.",
                 cwe_id="CWE-829",
+                confidence="high",
+            ))
+        if _FAIL_OPEN_OPT_OUT_RE.search(stripped):
+            out.append(Finding(
+                rule_id="APF307",
+                severity=Severity.WARNING,
+                category=Category.SECURITY,
+                message="CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1 disables fail-closed safeguards.",
+                file_path=file_label,
+                line=idx,
+                snippet=stripped[:120],
+                remediation="Remove this opt-out so headless agent runs fail closed.",
+                cwe_id="CWE-276",
                 confidence="high",
             ))
         if _SHELL_EVAL_VAR_RE.search(stripped):
@@ -167,6 +181,19 @@ def _scan_dockerfile(raw_src: str, file_label: str) -> list[Finding]:
                 snippet=stripped[:120],
                 remediation="Pass secrets at container runtime via --env or secret mounts.",
                 cwe_id="CWE-798",
+                confidence="high",
+            ))
+        if _FAIL_OPEN_OPT_OUT_RE.search(stripped):
+            out.append(Finding(
+                rule_id="APF307",
+                severity=Severity.WARNING,
+                category=Category.SECURITY,
+                message="Dockerfile sets CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1, disabling fail-closed safeguards.",
+                file_path=file_label,
+                line=idx,
+                snippet=stripped[:120],
+                remediation="Remove this opt-out ENV setting.",
+                cwe_id="CWE-276",
                 confidence="high",
             ))
         if _DOCKER_USER_ROOT_RE.match(stripped):
