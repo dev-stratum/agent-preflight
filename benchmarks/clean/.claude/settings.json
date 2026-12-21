@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pytest -q)"
+    ],
+    "deny": [
+      "Read(~/.ssh/*)",
+      "Read(.env)"
+    ]
+  }
+}

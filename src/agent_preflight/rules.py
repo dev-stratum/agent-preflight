@@ -1,4 +1,4 @@
-"""Rule catalog, date-aware OpenAI/Anthropic retirement schedules, and policy tables."""
+"""Rule catalog (25 rules), date-aware OpenAI/Anthropic retirement schedules, and policy tables."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ CONTEXT_CLIFF_TOKEN_THRESHOLD = 272_000
 ULTRAFAST_DOUBLING_DATE = "2027-03-01"
 FINE_TUNE_SELF_SERVE_CUTOFF = "2026-12-15"
 EU_RESIDENCY_FAST_DEPRECATION = "2027-01-11"
+INTEL_MAC_CODEX_SUNSET = "2027-01-15"
 
 # Tuple schema: (sunset_iso_date, recommended_replacement, extra_note)
 MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
-    # OpenAI 2025-2026 shutdowns
     "gpt-4.5-preview": ("2025-07-14", "gpt-6.2-astra", "Removed from the API."),
     "o1-preview": ("2025-07-28", "gpt-6.2-sol", "Removed from the API."),
     "o1-mini": ("2025-07-28", "gpt-6-luna", "Removed from the API."),
@@ -36,7 +36,7 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "o4-mini-deep-research": ("2026-07-23", "gpt-6.2-sol", "Shut down July 23, 2026."),
     "gpt-4o-search-preview": ("2026-07-23", "gpt-6.2-astra", "Use web_search tool on Responses API."),
     "gpt-4o-mini-search-preview": ("2026-07-23", "gpt-6-luna", "Use web_search tool on Responses API."),
-    "gpt-4o-audio-preview": ("2026-07-23", "gpt-live-1.1", "Shut down July 23, 2026."),
+    "gpt-4o-audio-preview": ("2026-07-23", "gpt-live-1.2", "Shut down July 23, 2026."),
     "babbage-002": ("2026-09-28", "gpt-6-luna", "Legacy completions model shut down."),
     "davinci-002": ("2026-09-28", "gpt-6-luna", "Legacy completions model shut down."),
     "gpt-3.5-turbo-instruct": ("2026-09-28", "gpt-6-luna", "Legacy completions model shut down."),
@@ -64,7 +64,6 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "gpt-5-pro": ("2026-12-11", "gpt-6.3-astra", "Shut down Dec 11, 2026."),
     "gpt-5-mini": ("2026-12-11", "gpt-6-luna", "Shut down Dec 11, 2026."),
     "gpt-5-nano": ("2026-12-11", "gpt-6-luna", "Shut down Dec 11, 2026."),
-    # OpenAI upcoming 2027 retirements
     "tts-1": ("2027-01-06", "gpt-realtime-2.1-mini", "Not a drop-in rename: replacement requires Realtime API."),
     "tts-1-hd": ("2027-01-06", "gpt-realtime-2.1", "Not a drop-in rename: replacement requires Realtime API."),
     "gpt-4o-mini-tts": ("2027-01-06", "gpt-realtime-2.1-mini", "Not a drop-in rename: replacement requires Realtime API."),
@@ -74,18 +73,17 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "gpt-4.1-mini": ("2027-01-14", "gpt-6-luna", "Note: gpt-6-luna does not support fine-tuning."),
     "gpt-realtime": ("2027-01-20", "gpt-realtime-2.1", "Migrate to Realtime 2.1."),
     "gpt-4o-realtime-preview": ("2027-01-20", "gpt-realtime-2.1", "Migrate to Realtime 2.1."),
-    "gpt-audio": ("2027-01-20", "gpt-live-1.1", "Migrate to Live 1.1."),
+    "gpt-audio": ("2027-01-20", "gpt-live-1.2", "Migrate to Live 1.2."),
     "gpt-5.5-cyber-preview": ("2027-02-01", "gpt-6.3-astra", "Preview retires Feb 1, 2027."),
     "gpt-image-2": ("2027-02-10", "gpt-image-2.1", "Retires Feb 10, 2027."),
-    "whisper-1": ("2027-02-26", "gpt-live-1.1", "Audio transcription model retires Feb 26, 2027."),
-    "gpt-4o-transcribe": ("2027-02-26", "gpt-live-1.1", "Audio transcription model retires Feb 26, 2027."),
-    "gpt-4o-mini-transcribe": ("2027-02-26", "gpt-live-1.1", "Audio transcription model retires Feb 26, 2027."),
+    "whisper-1": ("2027-02-26", "gpt-live-1.2", "Audio transcription model retires Feb 26, 2027."),
+    "gpt-4o-transcribe": ("2027-02-26", "gpt-live-1.2", "Audio transcription model retires Feb 26, 2027."),
+    "gpt-4o-mini-transcribe": ("2027-02-26", "gpt-live-1.2", "Audio transcription model retires Feb 26, 2027."),
     "gpt-5.1": ("2027-04-01", "gpt-6.2-astra", "Retires Apr 1, 2027."),
     "gpt-5.3-codex": ("2027-04-01", "gpt-6.2-sol", "Retires Apr 1, 2027."),
     "gpt-5.4-nano": ("2027-04-01", "gpt-6-luna", "Retires Apr 1, 2027."),
     "gpt-realtime-2": ("2027-06-01", "gpt-realtime-2.1", "Deprecated Dec 1, 2026; retires Jun 1, 2027."),
-    "gpt-live-1": ("2027-06-01", "gpt-live-1.1", "Deprecated Dec 1, 2026; retires Jun 1, 2027."),
-    # Anthropic Claude 3.x, 4.x, and 4.5 retirements
+    "gpt-live-1": ("2027-06-01", "gpt-live-1.2", "Deprecated Dec 1, 2026; gpt-live-1.2 launched Dec 18, 2026."),
     "claude-3-5-sonnet": ("2025-10-28", "claude-sonnet-5-5", "Retired Oct 28, 2025."),
     "claude-3-5-sonnet-20240620": ("2025-10-28", "claude-sonnet-5-5", "Retired Oct 28, 2025."),
     "claude-3-5-sonnet-20241022": ("2025-10-28", "claude-sonnet-5-5", "Retired Oct 28, 2025."),
@@ -109,7 +107,6 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "claude-opus-4-5-20251101": ("2027-01-22", "claude-opus-5-5", "Deprecated Nov 23, 2026; retires Jan 22, 2027."),
 }
 
-# Only applied when codemod is explicitly invoked with --allow-model-migrations.
 SAFE_AUTO_MODEL_MIGRATIONS: dict[str, str] = {
     "gpt-4o": "gpt-6.2-astra",
     "gpt-4o-mini": "gpt-6-luna",
@@ -223,205 +220,37 @@ _KNOWN_MODEL_PREFIXES: tuple[str, ...] = (
 )
 
 RULES: dict[str, RuleMetadata] = {
-    "APF001": RuleMetadata(
-        rule_id="APF001",
-        name="retired-model-or-endpoint",
-        short_description="Retired or deprecated OpenAI/Anthropic model ID (incl. ft: fine-tunes, dall-e-2/3) or API endpoint.",
-        category=Category.MIGRATION,
-        default_severity=Severity.ERROR,
-        confidence="high",
-    ),
-    "APF002": RuleMetadata(
-        rule_id="APF002",
-        name="chat-completions-tools-unsupported",
-        short_description="Tools/function calling used on chat.completions with a Responses-only model.",
-        category=Category.MIGRATION,
-        default_severity=Severity.ERROR,
-        confidence="high",
-    ),
-    "APF003": RuleMetadata(
-        rule_id="APF003",
-        name="unsupported-reasoning-or-sampling-param",
-        short_description="Unsupported reasoning effort/mode, sampling parameter, service_tier, or Claude output_format.",
-        category=Category.MIGRATION,
-        default_severity=Severity.ERROR,
-        confidence="high",
-    ),
-    "APF004": RuleMetadata(
-        rule_id="APF004",
-        name="legacy-responses-or-messages-param",
-        short_description="Legacy Responses API parameter or missing required max_tokens on Anthropic Messages API.",
-        category=Category.MIGRATION,
-        default_severity=Severity.WARNING,
-        confidence="high",
-    ),
-    "APF005": RuleMetadata(
-        rule_id="APF005",
-        name="prefix-mutation-drops-reasoning",
-        short_description="Mid-conversation history prefix mutation invalidates cached reasoning items.",
-        category=Category.RELIABILITY,
-        default_severity=Severity.WARNING,
-        confidence="medium",
-    ),
-    "APF006": RuleMetadata(
-        rule_id="APF006",
-        name="prompt-cache-breaker",
-        short_description="Uncached GPT-6.2/6.3 top-level instructions or volatile prefix breaks prompt caching.",
-        category=Category.MIGRATION,
-        default_severity=Severity.WARNING,
-        confidence="high",
-    ),
-    "APF007": RuleMetadata(
-        rule_id="APF007",
-        name="pricing-cliff-risk",
-        short_description="Input budget exceeds 272K context cliff or uses GPT-6.2 ultrafast before 2027-03-01 doubling.",
-        category=Category.MIGRATION,
-        default_severity=Severity.WARNING,
-        confidence="medium",
-    ),
-    "APF008": RuleMetadata(
-        rule_id="APF008",
-        name="unsafe-agent-sdk-sandbox",
-        short_description="OpenAI Agents SDK / codex_tool / SandboxAgent Manifest / GPT-6.3 persistent mode lacks bounds.",
-        category=Category.SECURITY,
-        default_severity=Severity.WARNING,
-        cwe_id="CWE-250",
-        confidence="medium",
-    ),
-    "APF009": RuleMetadata(
-        rule_id="APF009",
-        name="anthropic-2026-api-break",
-        short_description="Anthropic API 2026-10-21 breaking change (temperature/top_p/top_k, prefill, blocks, speed, Agent SDK).",
-        category=Category.MIGRATION,
-        default_severity=Severity.ERROR,
-        confidence="high",
-    ),
-    "APF101": RuleMetadata(
-        rule_id="APF101",
-        name="missing-http-timeout",
-        short_description="Outbound HTTP or LLM client call omits an explicit timeout.",
-        category=Category.RELIABILITY,
-        default_severity=Severity.WARNING,
-        cwe_id="CWE-400",
-        confidence="medium",
-    ),
-    "APF102": RuleMetadata(
-        rule_id="APF102",
-        name="swallowed-error",
-        short_description="Broad exception handler or discarded error hides failures.",
-        category=Category.RELIABILITY,
-        default_severity=Severity.WARNING,
-        cwe_id="CWE-390",
-        confidence="medium",
-    ),
-    "APF103": RuleMetadata(
-        rule_id="APF103",
-        name="stub-implementation",
-        short_description="Non-abstract function body contains only a placeholder stub.",
-        category=Category.RELIABILITY,
-        default_severity=Severity.NOTE,
-        confidence="medium",
-    ),
-    "APF104": RuleMetadata(
-        rule_id="APF104",
-        name="unbounded-loop-or-panic",
-        short_description="Unbounded agent loop or Rust .unwrap()/.expect() outside #[cfg(test)].",
-        category=Category.RELIABILITY,
-        default_severity=Severity.WARNING,
-        cwe_id="CWE-835",
-        confidence="medium",
-    ),
-    "APF201": RuleMetadata(
-        rule_id="APF201",
-        name="tainted-command-execution",
-        short_description="Untrusted input flows to OS command execution (intra- or cross-file taint).",
-        category=Category.SECURITY,
-        default_severity=Severity.ERROR,
-        cwe_id="CWE-78",
-        confidence="high",
-    ),
-    "APF202": RuleMetadata(
-        rule_id="APF202",
-        name="tainted-eval-or-sql",
-        short_description="Untrusted input flows to dynamic code evaluation or raw SQL execution.",
-        category=Category.SECURITY,
-        default_severity=Severity.ERROR,
-        cwe_id="CWE-94",
-        confidence="high",
-    ),
-    "APF203": RuleMetadata(
-        rule_id="APF203",
-        name="tainted-path-traversal",
-        short_description="Untrusted input flows to filesystem access without containment check.",
-        category=Category.SECURITY,
-        default_severity=Severity.ERROR,
-        cwe_id="CWE-22",
-        confidence="high",
-    ),
-    "APF204": RuleMetadata(
-        rule_id="APF204",
-        name="tainted-ssrf",
-        short_description="Untrusted URL flows to outbound network request without host/scheme validation.",
-        category=Category.SECURITY,
-        default_severity=Severity.ERROR,
-        cwe_id="CWE-918",
-        confidence="high",
-    ),
-    "APF301": RuleMetadata(
-        rule_id="APF301",
-        name="unpinned-mcp-runner",
-        short_description="MCP launcher executes unpinned npx/uvx/pipx/bunx package or remote script.",
-        category=Category.SUPPLY_CHAIN,
-        default_severity=Severity.WARNING,
-        cwe_id="CWE-1357",
-        confidence="high",
-    ),
-    "APF302": RuleMetadata(
-        rule_id="APF302",
-        name="hardcoded-secret",
-        short_description="Hardcoded API token or bearer credential detected in source or config.",
-        category=Category.SECURITY,
-        default_severity=Severity.ERROR,
-        cwe_id="CWE-798",
-        confidence="high",
-    ),
-    "APF303": RuleMetadata(
-        rule_id="APF303",
-        name="overbroad-mcp-exposure",
-        short_description="Over-broad MCP root, STDIO shell wrapper, unencrypted HTTP endpoint, or unsafe codex.toml sandbox.",
-        category=Category.SECURITY,
-        default_severity=Severity.ERROR,
-        cwe_id="CWE-250",
-        confidence="high",
-    ),
-    "APF304": RuleMetadata(
-        rule_id="APF304",
-        name="unsafe-github-workflow",
-        short_description="GitHub Actions pull_request_target risk, expression script injection, write-all, or mutable ref.",
-        category=Category.SUPPLY_CHAIN,
-        default_severity=Severity.ERROR,
-        cwe_id="CWE-77",
-        confidence="high",
-    ),
-    "APF305": RuleMetadata(
-        rule_id="APF305",
-        name="prompt-or-skill-poisoning",
-        short_description="Prompt injection or hidden bidirectional/zero-width Unicode in Agent Skill or instruction file.",
-        category=Category.SECURITY,
-        default_severity=Severity.ERROR,
-        cwe_id="CWE-74",
-        confidence="high",
-    ),
-    "APF306": RuleMetadata(
-        rule_id="APF306",
-        name="mcp-2026-stateless-oauth-violation",
-        short_description="MCP 2026-07-28 violation: legacy SSE/Mcp-Session-Id, deprecated capabilities, DCR without CIMD, missing RFC 9207 iss check, unverified requestState, or token passthrough.",
-        category=Category.SECURITY,
-        default_severity=Severity.WARNING,
-        cwe_id="CWE-345",
-        confidence="high",
-    ),
+    "APF001": RuleMetadata("APF001", "retired-model-or-endpoint", "Retired or deprecated OpenAI/Anthropic model ID (incl. ft: fine-tunes, dall-e-2/3) or API endpoint.", Category.MIGRATION, Severity.ERROR, confidence="high"),
+    "APF002": RuleMetadata("APF002", "chat-completions-tools-unsupported", "Tools/function calling used on chat.completions with a Responses-only model.", Category.MIGRATION, Severity.ERROR, confidence="high"),
+    "APF003": RuleMetadata("APF003", "unsupported-reasoning-or-sampling-param", "Unsupported reasoning effort/mode, sampling parameter, service_tier, or Claude output_format.", Category.MIGRATION, Severity.ERROR, confidence="high"),
+    "APF004": RuleMetadata("APF004", "legacy-responses-or-messages-param", "Legacy Responses API parameter or missing required max_tokens on Anthropic Messages API.", Category.MIGRATION, Severity.WARNING, confidence="high"),
+    "APF005": RuleMetadata("APF005", "prefix-mutation-drops-reasoning", "Mid-conversation history prefix mutation invalidates cached reasoning items.", Category.RELIABILITY, Severity.WARNING, confidence="medium"),
+    "APF006": RuleMetadata("APF006", "prompt-cache-breaker", "Uncached GPT-6.2/6.3 top-level instructions or volatile prefix breaks prompt caching.", Category.MIGRATION, Severity.WARNING, confidence="high"),
+    "APF007": RuleMetadata("APF007", "pricing-cliff-risk", "Input budget exceeds 272K context cliff or uses GPT-6.2 ultrafast before 2027-03-01 doubling.", Category.MIGRATION, Severity.WARNING, confidence="medium"),
+    "APF008": RuleMetadata("APF008", "unsafe-agent-sdk-sandbox", "OpenAI Agents SDK / codex_tool / SandboxAgent Manifest / GPT-6.3 persistent mode lacks bounds.", Category.SECURITY, Severity.WARNING, cwe_id="CWE-250", confidence="medium"),
+    "APF009": RuleMetadata("APF009", "anthropic-2026-api-break", "Anthropic API 2026-10-21 breaking change (temperature/top_p/top_k, prefill, blocks, speed, Agent SDK).", Category.MIGRATION, Severity.ERROR, confidence="high"),
+    "APF101": RuleMetadata("APF101", "missing-http-timeout", "Outbound HTTP or LLM client call omits an explicit timeout.", Category.RELIABILITY, Severity.WARNING, cwe_id="CWE-400", confidence="medium"),
+    "APF102": RuleMetadata("APF102", "swallowed-error", "Broad exception handler or discarded error hides failures.", Category.RELIABILITY, Severity.WARNING, cwe_id="CWE-390", confidence="medium"),
+    "APF103": RuleMetadata("APF103", "stub-implementation", "Non-abstract function body contains only a placeholder stub.", Category.RELIABILITY, Severity.NOTE, confidence="medium"),
+    "APF104": RuleMetadata("APF104", "unbounded-loop-or-panic", "Unbounded agent loop or Rust .unwrap()/.expect() outside #[cfg(test)].", Category.RELIABILITY, Severity.WARNING, cwe_id="CWE-835", confidence="medium"),
+    "APF201": RuleMetadata("APF201", "tainted-command-execution", "Untrusted input flows to OS command execution (intra- or cross-file taint).", Category.SECURITY, Severity.ERROR, cwe_id="CWE-78", confidence="high"),
+    "APF202": RuleMetadata("APF202", "tainted-eval-or-sql", "Untrusted input flows to dynamic code evaluation or raw SQL execution.", Category.SECURITY, Severity.ERROR, cwe_id="CWE-94", confidence="high"),
+    "APF203": RuleMetadata("APF203", "tainted-path-traversal", "Untrusted input flows to filesystem access without containment check.", Category.SECURITY, Severity.ERROR, cwe_id="CWE-22", confidence="high"),
+    "APF204": RuleMetadata("APF204", "tainted-ssrf", "Untrusted URL flows to outbound network request without host/scheme validation.", Category.SECURITY, Severity.ERROR, cwe_id="CWE-918", confidence="high"),
+    "APF301": RuleMetadata("APF301", "unpinned-mcp-runner", "MCP launcher executes unpinned npx/uvx/pipx/bunx package or remote script.", Category.SUPPLY_CHAIN, Severity.WARNING, cwe_id="CWE-1357", confidence="high"),
+    "APF302": RuleMetadata("APF302", "hardcoded-secret", "Hardcoded API token or bearer credential detected in source or config.", Category.SECURITY, Severity.ERROR, cwe_id="CWE-798", confidence="high"),
+    "APF303": RuleMetadata("APF303", "overbroad-mcp-exposure", "Over-broad MCP root, STDIO shell wrapper, unencrypted HTTP endpoint, or unsafe codex.toml sandbox.", Category.SECURITY, Severity.ERROR, cwe_id="CWE-250", confidence="high"),
+    "APF304": RuleMetadata("APF304", "unsafe-github-workflow", "GitHub Actions pull_request_target risk, expression script injection, write-all, or mutable ref.", Category.SUPPLY_CHAIN, Severity.ERROR, cwe_id="CWE-77", confidence="high"),
+    "APF305": RuleMetadata("APF305", "prompt-or-skill-poisoning", "Prompt injection or hidden bidirectional/zero-width/tag Unicode in Agent Skill or instruction file.", Category.SECURITY, Severity.ERROR, cwe_id="CWE-74", confidence="high"),
+    "APF306": RuleMetadata("APF306", "mcp-2026-stateless-oauth-violation", "MCP 2026-07-28 violation: legacy SSE/Mcp-Session-Id, deprecated capabilities, DCR without CIMD, missing RFC 9207 iss check, unverified requestState, or token passthrough.", Category.SECURITY, Severity.WARNING, cwe_id="CWE-345", confidence="high"),
+    "APF307": RuleMetadata("APF307", "agent-state-and-skill-shield", "Coding-agent state/skill risk: .claude/settings.local.json inline secret or wildcard allow, hidden HTML comment instructions, Unicode Tag smuggling, or escalated allowed-tools.", Category.SECURITY, Severity.ERROR, cwe_id="CWE-276", confidence="high"),
+    "APF308": RuleMetadata("APF308", "unsafe-script-or-dockerfile", "Unsafe shell script or Dockerfile used in AI/MCP runtimes (curl|sh, dynamic eval, root USER, ENV secret, or unpinned :latest).", Category.SUPPLY_CHAIN, Severity.WARNING, cwe_id="CWE-250", confidence="high"),
 }
+
+
+def has_unicode_tag_smuggling(raw_text: str) -> bool:
+    """Return True if text contains invisible Unicode Tag characters (U+E0000..U+E007F)."""
+    return any(0xE0000 <= ord(ch) <= 0xE007F for ch in raw_text)
 
 
 def extract_finetune_base_model(model_name: str) -> str | None:
@@ -470,10 +299,7 @@ def resolve_retirement_status(
     sunset_iso: str,
     reference_date: date | None = None,
 ) -> tuple[str, Severity, int]:
-    """Classify retirement date relative to reference UTC date.
-
-    Returns (status_label, severity, days_remaining).
-    """
+    """Classify retirement date relative to reference UTC date."""
     today = reference_date if reference_date is not None else datetime.now(timezone.utc).date()
     sunset = _parse_iso_date(sunset_iso)
     delta_days = (sunset - today).days
@@ -489,11 +315,7 @@ def match_retired_model(
     extra_retirements: dict[str, tuple[str, str, str]] | None = None,
     reference_date: date | None = None,
 ) -> tuple[str, str, str, str, Severity, int] | None:
-    """Return (matched_key, sunset_iso, status, replacement_with_note, severity, days_remaining) or None.
-
-    Automatically resolves OpenAI `ft:<base>:<org>:<name>:<id>` fine-tuned IDs
-    to their base model's shutdown date.
-    """
+    """Return (matched_key, sunset_iso, status, replacement_with_note, severity, days_remaining) or None."""
     norm_orig = model_name.strip().lower()
     if not norm_orig:
         return None

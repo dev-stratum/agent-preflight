@@ -46,18 +46,30 @@ def render_html_report(
                 for h in item.taint_hops
             )
             flow_html = f"<div class='flow'><strong>Flow:</strong> {steps}</div>"
+        verify_html = (
+            f"<div class='rem'><strong>Verify:</strong> <code>{_esc(item.verify_command)}</code></div>"
+            if item.verify_command
+            else ""
+        )
+        uncert_html = (
+            f"<div class='rem'><strong>Uncertainty:</strong> {_esc(item.uncertainty)}</div>"
+            if item.uncertainty
+            else ""
+        )
         finding_rows.append(
             "<tr>"
-            f"<td><span class='badge {sev_cls}'>{_esc(item.severity.value.upper())}</span></td>"
+            f"<td><span class='badge {sev_cls}'>{_esc(item.severity.value.upper())}</span>"
+            f"<div class='reach'>{_esc(item.resolved_reachability)}</div></td>"
             f"<td><code>{_esc(item.rule_id)}</code></td>"
             f"<td><code>{_esc(rel_p)}:{item.line}</code></td>"
             f"<td>{_esc(item.message)}{flow_html}"
-            f"<div class='rem'><strong>Fix:</strong> {_esc(item.remediation)}</div></td>"
+            f"<div class='rem'><strong>Fix:</strong> {_esc(item.remediation)}</div>"
+            f"{verify_html}{uncert_html}</td>"
             "</tr>"
         )
 
     findings_section = (
-        "<table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Details</th></tr></thead>"
+        "<table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Evidence &amp; Remediation</th></tr></thead>"
         f"<tbody>{''.join(finding_rows)}</tbody></table>"
         if finding_rows
         else "<p class='empty'>0 findings detected.</p>"
@@ -90,7 +102,7 @@ def render_html_report(
         "<meta name='viewport' content='width=device-width,initial-scale=1'>\n"
         f"<title>agent-preflight v{_esc(TOOL_VERSION)} Audit Report</title>\n"
         "<style>\n"
-        "body{font-family:system-ui,-apple-system,sans-serif;margin:2rem auto;max-width:1100px;"
+        "body{font-family:system-ui,-apple-system,sans-serif;margin:2rem auto;max-width:1120px;"
         "padding:0 1rem;color:#111827;background:#f9fafb;line-height:1.45}\n"
         "h1{margin:0 0 .25rem}h2{margin:2rem 0 .75rem;font-size:1.15rem}\n"
         ".sub{color:#4b5563;margin:0 0 1.5rem;font-size:.95rem}\n"
@@ -103,6 +115,7 @@ def render_html_report(
         "th{background:#f3f4f6;font-size:.8rem;text-transform:uppercase;color:#374151}\n"
         "code{font-family:ui-monospace,Consolas,monospace;font-size:.84em;background:#f3f4f6;padding:.1rem .3rem;border-radius:4px}\n"
         ".badge{display:inline-block;padding:.12rem .45rem;border-radius:999px;font-size:.75rem;font-weight:600}\n"
+        ".reach{font-size:.72rem;color:#6b7280;margin-top:.25rem}\n"
         ".sev-error,.status-shutdown{background:#fee2e2;color:#991b1b}\n"
         ".sev-warning,.status-imminent{background:#fef3c7;color:#92400e}\n"
         ".sev-note,.status-deprecated{background:#e0e7ff;color:#3730a3}\n"

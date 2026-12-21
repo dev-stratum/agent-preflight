@@ -50,6 +50,7 @@ def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports() ->
         "--format", "text",
         str(REPO_ROOT / "src"),
         str(REPO_ROOT / "integrations"),
+        str(REPO_ROOT / "sdks"),
         str(REPO_ROOT / "AGENTS.md"),
         str(REPO_ROOT / "SECURITY.md"),
         str(REPO_ROOT / "CONTRIBUTING.md"),
@@ -65,12 +66,13 @@ def test_repository_zero_pii_and_zero_machine_path_leaks() -> None:
         REPO_ROOT / "tests",
         REPO_ROOT / "benchmarks",
         REPO_ROOT / "integrations",
+        REPO_ROOT / "sdks",
         REPO_ROOT / ".github",
         REPO_ROOT / ".codex",
     ]
     files_to_check: list[Path] = []
     for top_item in REPO_ROOT.iterdir():
-        if top_item.is_file() and top_item.name != "v030_full.txt":
+        if top_item.is_file():
             files_to_check.append(top_item)
     for folder in roots:
         if not folder.exists():
@@ -78,7 +80,7 @@ def test_repository_zero_pii_and_zero_machine_path_leaks() -> None:
         for sub in folder.rglob("*"):
             if not sub.is_file():
                 continue
-            if any(part == "__pycache__" or part.endswith(".egg-info") for part in sub.parts):
+            if any(part == "__pycache__" or part == "target" or part.endswith(".egg-info") for part in sub.parts):
                 continue
             files_to_check.append(sub)
 
@@ -126,7 +128,6 @@ def test_hunk_level_staged_diff_ignores_untouched_lines(tmp_path: Path, monkeypa
     subprocess.run(["git", "add", "app.py"], cwd=str(tmp_path), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=str(tmp_path), check=True, capture_output=True)
 
-    # Modify ONLY the safe function; old untouched APF201 must not fail --staged.
     target.write_text('import os\ndef old(cmd):\n    os.system(cmd)\n\ndef safe():\n    return 2\n', encoding="utf-8")
     subprocess.run(["git", "add", "app.py"], cwd=str(tmp_path), check=True, capture_output=True)
     monkeypatch.chdir(tmp_path)  # type: ignore[attr-defined]

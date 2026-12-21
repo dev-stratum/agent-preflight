@@ -1,4 +1,4 @@
-"""Standalone offline benchmark harness verifying polyglot precision, recall, and cross-file taint."""
+"""Standalone offline benchmark harness verifying 8-language precision, recall, and cross-file taint."""
 
 from __future__ import annotations
 
@@ -12,12 +12,13 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source  # noqa: E402
 from agent_preflight.import_graph import ProjectSymbolGraph  # noqa: E402
 from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source  # noqa: E402
 from agent_preflight.polyglot_scanner import scan_clike_source  # noqa: E402
 from agent_preflight.py_scanner import scan_python_source  # noqa: E402
 
-REF_DATE = date(2026, 12, 20)
+REF_DATE = date(2026, 12, 21)
 
 EXPECTED_VULNERABLE_RULES: dict[str, set[str]] = {
     "openai_legacy_and_taint.py": {
@@ -39,63 +40,53 @@ EXPECTED_VULNERABLE_RULES: dict[str, set[str]] = {
     "unsafe.mcp.json": {"APF301", "APF302", "APF303", "APF306"},
     "poisoned_SKILL.md": {"APF305"},
     "unsafe_workflow.yml": {"APF304"},
+    ".claude/settings.local.json": {"APF307"},
+    "comment_poisoned_SKILL.md": {"APF305", "APF307"},
+    "deploy_agent.sh": {"APF301", "APF307", "APF308"},
+    "Dockerfile": {"APF302", "APF308"},
+    "AgentClient.java": {"APF001", "APF101", "APF201"},
+    "AgentService.cs": {"APF001", "APF101", "APF201"},
 }
 
 
 def _scan_dir(folder: Path) -> tuple[dict[str, set[str]], dict[str, list[object]]]:
-    files = sorted(item for item in folder.iterdir() if item.is_file())
+    files = sorted(item for item in folder.rglob("*") if item.is_file())
     graph = ProjectSymbolGraph.build(files, root_dir=folder)
     rule_map: dict[str, set[str]] = {}
     finding_map: dict[str, list[object]] = {}
     for target in files:
+        rel_key = target.relative_to(folder).as_posix()
         raw_src = target.read_text(encoding="utf-8")
         str_vars, num_vars, callee_sums = graph.resolve_for_file(target)
         ext = target.suffix.lower()
         if ext == ".py":
             found, _ = scan_python_source(
-                raw_src,
-                target.as_posix(),
-                initial_str_vars=str_vars,
-                initial_num_vars=num_vars,
-                callee_summaries=callee_sums,
-                reference_date=REF_DATE,
+                raw_src, target.as_posix(), initial_str_vars=str_vars,
+                initial_num_vars=num_vars, callee_summaries=callee_sums, reference_date=REF_DATE,
             )
         elif ext in (".ts", ".tsx", ".js", ".mjs", ".cjs"):
             found, _ = scan_clike_source(
-                raw_src,
-                target.as_posix(),
-                lang="js",
-                initial_str_vars=str_vars,
-                initial_num_vars=num_vars,
-                callee_summaries=callee_sums,
-                reference_date=REF_DATE,
+                raw_src, target.as_posix(), lang="js", initial_str_vars=str_vars,
+                initial_num_vars=num_vars, callee_summaries=callee_sums, reference_date=REF_DATE,
             )
         elif ext == ".go":
             found, _ = scan_clike_source(
-                raw_src,
-                target.as_posix(),
-                lang="go",
-                initial_str_vars=str_vars,
-                initial_num_vars=num_vars,
-                callee_summaries=callee_sums,
-                reference_date=REF_DATE,
+                raw_src, target.as_posix(), lang="go", initial_str_vars=str_vars,
+                initial_num_vars=num_vars, callee_summaries=callee_sums, reference_date=REF_DATE,
             )
         elif ext == ".rs":
             found, _ = scan_clike_source(
-                raw_src,
-                target.as_posix(),
-                lang="rs",
-                initial_str_vars=str_vars,
-                initial_num_vars=num_vars,
-                callee_summaries=callee_sums,
-                reference_date=REF_DATE,
+                raw_src, target.as_posix(), lang="rs", initial_str_vars=str_vars,
+                initial_num_vars=num_vars, callee_summaries=callee_sums, reference_date=REF_DATE,
             )
+        elif is_extra_lang_target(target):
+            found = scan_extra_language_source(raw_src, target.as_posix(), reference_date=REF_DATE)
         elif is_manifest_target(target):
             found = scan_manifest_source(raw_src, target.as_posix())
         else:
             found = []
-        rule_map[target.name] = {item.rule_id for item in found}
-        finding_map[target.name] = list(found)
+        rule_map[rel_key] = {item.rule_id for item in found}
+        finding_map[rel_key] = list(found)
     return (rule_map, finding_map)
 
 
@@ -113,40 +104,38 @@ def evaluate(strict: bool = False) -> tuple[int, int, int, float, float, float]:
     fp = 0
     details: list[str] = []
 
-    for fname, expected in EXPECTED_VULNERABLE_RULES.items():
-        actual = vuln_rules.get(fname, set())
+    for rel_key, expected in EXPECTED_VULNERABLE_RULES.items():
+        actual = vuln_rules.get(rel_key, set())
         missing = sorted(expected - actual)
         extra = sorted(actual - expected)
         tp += len(expected & actual)
         fn += len(missing)
         fp += len(extra)
         if missing:
-            details.append(f"MISS {fname}: {missing}")
+            details.append(f"MISS {rel_key}: {missing}")
         if extra:
-            details.append(f"EXTRA {fname}: {extra}")
+            details.append(f"EXTRA {rel_key}: {extra}")
 
-    py_cf_items = vuln_findings.get("cross_file_source.py", [])
     has_py_cross = any(
         any("cross_file_sink.py" in hop.file_path for hop in getattr(item, "taint_hops", ()))
-        for item in py_cf_items
+        for item in vuln_findings.get("cross_file_source.py", [])
     )
     if not has_py_cross:
         details.append("MISS Python cross-file taint hop referencing cross_file_sink.py")
         fn += 1
 
-    ts_cf_items = vuln_findings.get("ts_cross_source.ts", [])
     has_ts_cross = any(
         any("ts_cross_sink.ts" in hop.file_path for hop in getattr(item, "taint_hops", ()))
-        for item in ts_cf_items
+        for item in vuln_findings.get("ts_cross_source.ts", [])
     )
     if not has_ts_cross:
         details.append("MISS TypeScript cross-file taint hop referencing ts_cross_sink.ts")
         fn += 1
 
-    for fname, actual in clean_rules.items():
+    for rel_key, actual in clean_rules.items():
         if actual:
             fp += len(actual)
-            details.append(f"CLEAN_FP {fname}: {sorted(actual)}")
+            details.append(f"CLEAN_FP {rel_key}: {sorted(actual)}")
 
     precision = (tp / (tp + fp) * 100.0) if (tp + fp) else 100.0
     recall = (tp / (tp + fn) * 100.0) if (tp + fn) else 100.0

@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(API_KEY=inline_secret_value_12345 curl https://example.com)",
+      "Bash(*)"
+    ],
+    "deny": []
+  }
+}

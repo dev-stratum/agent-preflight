@@ -149,7 +149,7 @@ def test_audit_mcp_snapshots_and_doctor_cli(tmp_path: Path, capsys: object) -> N
     captured = capsys.readouterr()  # type: ignore[attr-defined]
     doc = json.loads(captured.out)
     assert doc["ok"] is True
-    assert doc["rules_count"] == 23
+    assert doc["rules_count"] == 25
     assert doc["codex_csv_schema_ok"] is True
     assert doc["codex_json_schema_ok"] is True
 

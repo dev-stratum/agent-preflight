@@ -1,4 +1,4 @@
-"""Command-line entry point for agent-preflight (scan, inventory, audit-mcp, doctor)."""
+"""Command-line entry point (scan, inventory, audit-mcp, lock, verify-lock, diff-reports, doctor)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,14 @@ from datetime import date
 from pathlib import Path
 from typing import Sequence
 
+from agent_preflight.agent_lock import (
+    DEFAULT_LOCKFILE_NAME,
+    build_lockfile,
+    check_deleted_deny_rules,
+    verify_lockfile,
+)
 from agent_preflight.codemod import run_codemods
+from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source
 from agent_preflight.html_report import render_html_report
 from agent_preflight.import_graph import ProjectSymbolGraph
 from agent_preflight.inventory import build_inventory, format_inventory_markdown
@@ -22,6 +29,7 @@ from agent_preflight.mcp_audit import audit_mcp_snapshots, format_mcp_audit_mark
 from agent_preflight.models import TOOL_VERSION, Category, Finding, ScanReport, Severity
 from agent_preflight.polyglot_scanner import scan_clike_source
 from agent_preflight.py_scanner import scan_python_source
+from agent_preflight.report_diff import diff_scan_reports, format_report_diff_markdown
 from agent_preflight.rules import MODEL_RETIREMENTS, RULES, resolve_retirement_status
 from agent_preflight.sarif import (
     build_codex_csv,
@@ -39,20 +47,13 @@ _JS_EXTS: frozenset[str] = frozenset({".ts", ".tsx", ".js", ".mjs", ".cjs"})
 _GO_EXTS: frozenset[str] = frozenset({".go"})
 _RS_EXTS: frozenset[str] = frozenset({".rs"})
 _SKIP_DIRS: frozenset[str] = frozenset({
-    ".git",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    "node_modules",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    "target",
+    ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "node_modules", ".venv", "venv", "dist", "build", "target",
 })
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-_SUBCOMMANDS: frozenset[str] = frozenset({"scan", "inventory", "audit-mcp", "doctor"})
+_SUBCOMMANDS: frozenset[str] = frozenset({
+    "scan", "inventory", "audit-mcp", "lock", "verify-lock", "diff-reports", "doctor",
+})
 
 
 def _find_project_config(start_dir: Path) -> Path | None:
@@ -102,6 +103,8 @@ def _is_scannable_file(target_file: Path) -> bool:
     ext = target_file.suffix.lower()
     if ext in _PY_EXTS or ext in _JS_EXTS or ext in _GO_EXTS or ext in _RS_EXTS:
         return True
+    if is_extra_lang_target(target_file):
+        return True
     return is_manifest_target(target_file)
 
 
@@ -117,7 +120,6 @@ def _is_excluded(target_file: Path, base_dir: Path, excludes: list[str], ignore_
         norm = pattern.strip().replace("\\", "/").strip("/")
         if norm and (norm in posix_rel or norm in posix_full):
             return True
-
     for pat in ignore_pats:
         norm_p = pat.strip("/")
         if not norm_p:
@@ -193,20 +195,11 @@ def _git_diff_hunks(repo_root: Path, diff_ref: str | None, staged: bool) -> tupl
     elif diff_ref:
         git_args.append(diff_ref)
     try:
-        proc = subprocess.run(
-            git_args,
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        proc = subprocess.run(git_args, cwd=str(repo_root), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         return (None, f"Failed to execute git diff: {exc}")
     if proc.returncode != 0:
-        err_txt = proc.stderr.strip() or f"git diff exited with {proc.returncode}"
-        return (None, err_txt)
+        return (None, proc.stderr.strip() or f"git diff exited with {proc.returncode}")
     return (_parse_unified_diff_hunks(proc.stdout), None)
 
 
@@ -215,8 +208,7 @@ def _compute_finding_hash(item: Finding, base_dir: Path) -> str:
         rel = Path(item.file_path).resolve().relative_to(base_dir.resolve()).as_posix()
     except (ValueError, OSError):
         rel = item.file_path.replace("\\", "/")
-    material = f"{item.rule_id}|{rel}|{item.snippet.strip()}"
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{item.rule_id}|{rel}|{item.snippet.strip()}".encode("utf-8")).hexdigest()
 
 
 def _parse_custom_retirements(raw_cfg: object) -> dict[str, tuple[str, str, str]]:
@@ -225,9 +217,7 @@ def _parse_custom_retirements(raw_cfg: object) -> dict[str, tuple[str, str, str]
         return parsed
     for model_id, spec in raw_cfg.items():
         if isinstance(spec, dict) and isinstance(spec.get("sunset"), str):
-            repl = str(spec.get("replacement", "supported model"))
-            note = str(spec.get("note", "Custom policy retirement."))
-            parsed[str(model_id)] = (str(spec["sunset"]), repl, note)
+            parsed[str(model_id)] = (str(spec["sunset"]), str(spec.get("replacement", "supported model")), str(spec.get("note", "Custom policy retirement.")))
     return parsed
 
 
@@ -252,14 +242,13 @@ def _format_text(report: ScanReport, base_dir: Path) -> str:
 
 
 def _write_github_output(out_file: str, report: ScanReport) -> None:
-    target = Path(out_file)
     entries = [
         f"findings_count={report.total_count}",
         f"error_count={report.error_count}",
         f"warning_count={report.warning_count}",
         f"files_scanned={report.files_scanned}",
     ]
-    with target.open("a", encoding="utf-8") as handle:
+    with Path(out_file).open("a", encoding="utf-8") as handle:
         handle.write("\n".join(entries) + "\n")
 
 
@@ -291,27 +280,97 @@ def _run_inventory_cli(raw_args: Sequence[str]) -> int:
 
     targets = _collect_targets(opts.paths, base_dir, excludes, ignore_pats)
     inv = build_inventory(targets, root_dir=base_dir, extra_retirements=custom_ret, reference_date=ref_date)
-    if opts.format == "json":
-        sys.stdout.write(json.dumps(inv.to_dict(), indent=2) + "\n")
-    else:
-        sys.stdout.write(format_inventory_markdown(inv))
+    sys.stdout.write(json.dumps(inv.to_dict(), indent=2) + "\n" if opts.format == "json" else format_inventory_markdown(inv))
     return 0
 
 
 def _run_audit_mcp_cli(raw_args: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="agent-preflight audit-mcp")
-    parser.add_argument("snapshots", nargs="+", help="One or more captured MCP tools/list JSON snapshots.")
+    parser.add_argument("snapshots", nargs="+")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     opts = parser.parse_args(raw_args)
-    snap_paths = [Path(item) for item in opts.snapshots]
-    audit = audit_mcp_snapshots(snap_paths)
-    if opts.format == "json":
-        sys.stdout.write(json.dumps(audit.to_dict(), indent=2) + "\n")
-    else:
-        sys.stdout.write(format_mcp_audit_markdown(audit))
-    if audit.errors:
+    audit = audit_mcp_snapshots([Path(item) for item in opts.snapshots])
+    sys.stdout.write(json.dumps(audit.to_dict(), indent=2) + "\n" if opts.format == "json" else format_mcp_audit_markdown(audit))
+    return 2 if audit.errors else (0 if audit.passed else 1)
+
+
+def _run_lock_cli(raw_args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agent-preflight lock")
+    parser.add_argument("paths", nargs="*", default=["."])
+    parser.add_argument("--out", default=DEFAULT_LOCKFILE_NAME)
+    opts = parser.parse_args(raw_args)
+    cwd = Path.cwd().resolve()
+    cfg, cfg_root = _load_project_config(cwd)
+    base_dir = cfg_root if cfg_root is not None else cwd
+    raw_cfg_excl = cfg.get("exclude", [])
+    excludes: list[str] = [str(x) for x in raw_cfg_excl] if isinstance(raw_cfg_excl, list) else []
+    targets = _collect_targets(opts.paths, base_dir, excludes, _load_ignore_patterns(base_dir))
+    lock_doc = build_lockfile(targets, base_dir)
+    out_file = Path(opts.out) if Path(opts.out).is_absolute() else (base_dir / opts.out)
+    out_file.write_bytes((json.dumps(lock_doc, indent=2) + "\n").encode("utf-8"))
+    entries = lock_doc.get("entries")
+    count = len(entries) if isinstance(entries, dict) else 0
+    print(f"Wrote {count} integrity hash(es) to {out_file.as_posix()}.")
+    return 0
+
+
+def _run_verify_lock_cli(raw_args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agent-preflight verify-lock")
+    parser.add_argument("paths", nargs="*", default=["."])
+    parser.add_argument("--lockfile", default=DEFAULT_LOCKFILE_NAME)
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    opts = parser.parse_args(raw_args)
+    cwd = Path.cwd().resolve()
+    cfg, cfg_root = _load_project_config(cwd)
+    base_dir = cfg_root if cfg_root is not None else cwd
+    lf = Path(opts.lockfile) if Path(opts.lockfile).is_absolute() else (base_dir / opts.lockfile)
+    if not lf.is_file():
+        print(f"agent-preflight error: lockfile not found: {lf.as_posix()}", file=sys.stderr)
         return 2
-    return 0 if audit.passed else 1
+    try:
+        loaded = json.loads(lf.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"agent-preflight error: invalid lockfile: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(loaded, dict):
+        print("agent-preflight error: lockfile root must be a JSON object.", file=sys.stderr)
+        return 2
+    raw_cfg_excl = cfg.get("exclude", [])
+    excludes: list[str] = [str(x) for x in raw_cfg_excl] if isinstance(raw_cfg_excl, list) else []
+    targets = _collect_targets(opts.paths, base_dir, excludes, _load_ignore_patterns(base_dir))
+    res = verify_lockfile(loaded, targets, base_dir)
+    if opts.format == "json":
+        sys.stdout.write(json.dumps(res.to_dict(), indent=2) + "\n")
+    else:
+        status_txt = "OK" if res.ok else "DRIFT DETECTED"
+        sys.stdout.write(f"Lock verification: {status_txt} (modified={len(res.modified)}, added={len(res.added)}, removed={len(res.removed)})\n")
+        for item in res.modified:
+            sys.stdout.write(f"  MODIFIED: {item}\n")
+        for item in res.added:
+            sys.stdout.write(f"  ADDED: {item}\n")
+        for item in res.removed:
+            sys.stdout.write(f"  REMOVED: {item}\n")
+    return 0 if res.ok else 1
+
+
+def _run_diff_reports_cli(raw_args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agent-preflight diff-reports")
+    parser.add_argument("old_report")
+    parser.add_argument("new_report")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    opts = parser.parse_args(raw_args)
+    try:
+        old_doc = json.loads(Path(opts.old_report).read_text(encoding="utf-8"))
+        new_doc = json.loads(Path(opts.new_report).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"agent-preflight error: failed to load reports: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(old_doc, dict) or not isinstance(new_doc, dict):
+        print("agent-preflight error: report files must be JSON objects.", file=sys.stderr)
+        return 2
+    delta = diff_scan_reports(old_doc, new_doc)
+    sys.stdout.write(json.dumps(delta.to_dict(), indent=2) + "\n" if opts.format == "json" else format_report_diff_markdown(delta))
+    return 1 if delta.new_findings else 0
 
 
 def _run_doctor_cli(raw_args: Sequence[str]) -> int:
@@ -322,25 +381,12 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
     py_ok = sys.version_info >= (3, 10)
     py_typed_file = Path(__file__).resolve().parent / "py.typed"
     py_typed_ok = py_typed_file.is_file() and py_typed_file.read_bytes() == b"\n"
-
     sample = ScanReport(
-        findings=[Finding(
-            rule_id="APF201",
-            severity=Severity.ERROR,
-            category=Category.SECURITY,
-            message="Self-test finding.",
-            file_path="src/demo.py",
-            line=1,
-            snippet="os.system(x)",
-            remediation="Use subprocess.run with shell=False.",
-            cwe_id="CWE-78",
-            confidence="high",
-        )],
+        findings=[Finding(rule_id="APF201", severity=Severity.ERROR, category=Category.SECURITY, message="Self-test finding.", file_path="src/demo.py", line=1, snippet="os.system(x)", remediation="Use subprocess.run with shell=False.", cwe_id="CWE-78", confidence="high")],
         files_scanned=1,
     )
     csv_errs = validate_codex_csv(build_codex_csv(sample))
     json_errs = validate_codex_findings_json(build_codex_findings_json(sample))
-
     upcoming: list[tuple[int, str, str]] = []
     for m_id, (sunset_iso, _repl, _note) in MODEL_RETIREMENTS.items():
         status, _sev, days = resolve_retirement_status(sunset_iso)
@@ -348,7 +394,6 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
             upcoming.append((days, sunset_iso, m_id))
     upcoming.sort()
     next_ret = {"model": upcoming[0][2], "date": upcoming[0][1], "days": upcoming[0][0]} if upcoming else None
-
     ok = py_ok and py_typed_ok and not csv_errs and not json_errs
     payload: dict[str, object] = {
         "version": TOOL_VERSION,
@@ -365,10 +410,9 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
     if opts.format == "json":
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     else:
-        status_label = "OK" if ok else "FAIL"
         next_txt = f"{next_ret['model']} ({next_ret['date']}, {next_ret['days']}d)" if next_ret else "none"
         sys.stdout.write(
-            f"agent-preflight v{TOOL_VERSION} doctor: {status_label}\n"
+            f"agent-preflight v{TOOL_VERSION} doctor: {'OK' if ok else 'FAIL'}\n"
             f"  Python: {payload['python']} (supported={py_ok})\n"
             f"  py.typed LF: {py_typed_ok}\n"
             f"  Rules loaded: {len(RULES)} | Retirements tracked: {len(MODEL_RETIREMENTS)}\n"
@@ -381,38 +425,34 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
 def _build_scan_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-preflight",
-        description="Zero-dependency AI/MCP security, cross-file taint, AI-BOM, codemod, and migration suite.",
+        description="Unified zero-dependency AI/MCP security, lockfile, taint, AI-BOM, and migration suite.",
     )
-    parser.add_argument("paths", nargs="*", default=["."], help="Files or directories to scan.")
+    parser.add_argument("paths", nargs="*", default=["."])
     parser.add_argument("--version", action="version", version=f"agent-preflight {TOOL_VERSION}")
-    parser.add_argument(
-        "--format",
-        choices=("text", "json", "sarif", "github", "codex-csv", "codex-json", "markdown-pr", "html"),
-        default="text",
-        help="Output format.",
-    )
+    parser.add_argument("--format", choices=("text", "json", "sarif", "github", "codex-csv", "codex-json", "markdown-pr", "html"), default="text")
     parser.add_argument("--fail-on", choices=("error", "warning", "note", "none"), default=None)
-    parser.add_argument("--sarif-out", default="", help="Optional path to also write a SARIF 2.1.0 report.")
-    parser.add_argument("--html-out", default="", help="Optional path to also write an offline HTML audit report.")
-    parser.add_argument("--github-output", default="", help="Optional path to append GitHub Actions outputs.")
-    parser.add_argument("--baseline", default="", help="Path to baseline JSON suppressing acknowledged findings.")
-    parser.add_argument("--write-baseline", default="", help="Write current finding fingerprints to a baseline JSON.")
-    parser.add_argument("--exclude", default="", help="Comma-separated path fragments to exclude.")
-    parser.add_argument("--disable", default="", help="Comma-separated rule IDs to disable.")
-    parser.add_argument("--only-rules", default="", help="Comma-separated rule IDs to emit exclusively.")
-    parser.add_argument("--max-findings", type=int, default=0, help="Cap emitted findings (0 = unlimited).")
-    parser.add_argument("--diff", default="", help="Scan only changed line hunks against the given git ref.")
-    parser.add_argument("--staged", action="store_true", help="Scan only staged git line hunks.")
-    parser.add_argument("--fix", action="store_true", help="Apply deterministic AST/token-span codemods in place.")
-    parser.add_argument("--fix-dry-run", action="store_true", help="Print unified diffs for deterministic codemods.")
-    parser.add_argument("--allow-model-migrations", action="store_true", help="Opt-in to rewriting unambiguously retired model literals during --fix.")
-    parser.add_argument("--verify-codex-schema", action="store_true", help="Validate codex-csv/codex-json exports against live schema rules.")
+    parser.add_argument("--sarif-out", default="")
+    parser.add_argument("--html-out", default="")
+    parser.add_argument("--bundle-out", default="", help="Write HTML, SARIF, Codex CSV/JSON, and AI-BOM Markdown into a directory.")
+    parser.add_argument("--github-output", default="")
+    parser.add_argument("--baseline", default="")
+    parser.add_argument("--write-baseline", default="")
+    parser.add_argument("--exclude", default="")
+    parser.add_argument("--disable", default="")
+    parser.add_argument("--only-rules", default="")
+    parser.add_argument("--max-findings", type=int, default=0)
+    parser.add_argument("--diff", default="")
+    parser.add_argument("--staged", action="store_true")
+    parser.add_argument("--verify-deny-diff", default="", help="Flag removed .claude/settings*.json deny rules compared to git ref.")
+    parser.add_argument("--fix", action="store_true")
+    parser.add_argument("--fix-dry-run", action="store_true")
+    parser.add_argument("--allow-model-migrations", action="store_true")
+    parser.add_argument("--verify-codex-schema", action="store_true")
     return parser
 
 
 def _run_scan_cli(raw_args: Sequence[str]) -> int:
-    parser = _build_scan_parser()
-    opts = parser.parse_args(raw_args)
+    opts = _build_scan_parser().parse_args(raw_args)
     cwd = Path.cwd().resolve()
     cfg, cfg_root = _load_project_config(cwd)
     base_dir = cfg_root if cfg_root is not None else cwd
@@ -429,7 +469,6 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
     if opts.disable:
         disabled.update({seg.strip().upper() for seg in opts.disable.split(",") if seg.strip()})
     only_rules: set[str] = {seg.strip().upper() for seg in opts.only_rules.split(",") if seg.strip()} if opts.only_rules else set()
-
     custom_retirements = _parse_custom_retirements(cfg.get("custom_retirements"))
 
     hunk_filter: dict[str, set[int]] | None = None
@@ -441,26 +480,21 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
 
     targets = _collect_targets(opts.paths, base_dir, excludes, ignore_pats)
     if hunk_filter is not None:
-        filtered_targets: list[Path] = []
+        kept_targets: list[Path] = []
         for tgt in targets:
             try:
                 rel_p = tgt.resolve().relative_to(base_dir.resolve()).as_posix()
             except ValueError:
                 rel_p = tgt.as_posix()
             if rel_p in hunk_filter:
-                filtered_targets.append(tgt)
-        targets = filtered_targets
+                kept_targets.append(tgt)
+        targets = kept_targets
 
     if opts.fix or opts.fix_dry_run:
-        patches = run_codemods(
-            targets,
-            apply_changes=bool(opts.fix),
-            allow_model_migrations=bool(opts.allow_model_migrations),
-        )
+        patches = run_codemods(targets, apply_changes=bool(opts.fix), allow_model_migrations=bool(opts.allow_model_migrations))
         for patch in patches:
             sys.stdout.write(patch.diff)
-        action_word = "Applied" if opts.fix else "Previewed"
-        print(f"{action_word} {sum(p.changes for p in patches)} edit(s) across {len(patches)} file(s).", file=sys.stderr)
+        print(f"{'Applied' if opts.fix else 'Previewed'} {sum(p.changes for p in patches)} edit(s) across {len(patches)} file(s).", file=sys.stderr)
         return 0
 
     graph = ProjectSymbolGraph.build(targets, root_dir=base_dir)
@@ -468,13 +502,33 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
     suppressed_total = 0
     errors: list[str] = []
 
+    if opts.verify_deny_diff:
+        deny_hits, deny_err = check_deleted_deny_rules(base_dir, opts.verify_deny_diff)
+        if deny_err is not None:
+            errors.append(deny_err)
+        for dh in deny_hits:
+            removed_raw = dh.get("removed_deny_rules")
+            removed_list = [str(x) for x in removed_raw] if isinstance(removed_raw, list) else []
+            all_findings.append(Finding(
+                rule_id="APF307",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message=f"Protective permissions.deny rule(s) removed vs {opts.verify_deny_diff}: {', '.join(removed_list)}.",
+                file_path=str(dh.get("file", ".claude/settings.json")),
+                line=1,
+                snippet="permissions.deny deleted",
+                remediation="Restore removed deny rules unless explicitly approved by security owners.",
+                cwe_id="CWE-276",
+                confidence="high",
+                reachability="config",
+            ))
+
     for tgt in targets:
         try:
             raw_src = tgt.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             errors.append(f"{tgt.as_posix()}: {exc}")
             continue
-
         file_label = tgt.as_posix()
         ext = tgt.suffix.lower()
         file_findings: list[Finding] = []
@@ -482,33 +536,21 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
         str_vars, num_vars, callee_sums = graph.resolve_for_file(tgt)
 
         if ext in _PY_EXTS:
-            file_findings, file_suppressed = scan_python_source(
-                raw_src, file_label, initial_str_vars=str_vars, initial_num_vars=num_vars,
-                callee_summaries=callee_sums, extra_retirements=custom_retirements,
-            )
+            file_findings, file_suppressed = scan_python_source(raw_src, file_label, initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
         elif ext in _JS_EXTS:
-            file_findings, file_suppressed = scan_clike_source(
-                raw_src, file_label, lang="js", initial_str_vars=str_vars, initial_num_vars=num_vars,
-                callee_summaries=callee_sums, extra_retirements=custom_retirements,
-            )
+            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="js", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
         elif ext in _GO_EXTS:
-            file_findings, file_suppressed = scan_clike_source(
-                raw_src, file_label, lang="go", initial_str_vars=str_vars, initial_num_vars=num_vars,
-                callee_summaries=callee_sums, extra_retirements=custom_retirements,
-            )
+            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="go", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
         elif ext in _RS_EXTS:
-            file_findings, file_suppressed = scan_clike_source(
-                raw_src, file_label, lang="rs", initial_str_vars=str_vars, initial_num_vars=num_vars,
-                callee_summaries=callee_sums, extra_retirements=custom_retirements,
-            )
+            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="rs", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
+        elif is_extra_lang_target(tgt):
+            file_findings = scan_extra_language_source(raw_src, file_label, extra_retirements=custom_retirements)
         elif is_manifest_target(tgt):
             file_findings = scan_manifest_source(raw_src, file_label)
 
         suppressed_total += file_suppressed
         for item in file_findings:
-            if item.rule_id in disabled:
-                continue
-            if only_rules and item.rule_id not in only_rules:
+            if item.rule_id in disabled or (only_rules and item.rule_id not in only_rules):
                 continue
             if hunk_filter is not None:
                 try:
@@ -518,22 +560,18 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
                 changed_lines = hunk_filter.get(rel_p, set())
                 if not any(ln in changed_lines for ln in range(item.line, item.resolved_end_line + 1)):
                     continue
-            fp = _compute_finding_hash(item, base_dir)
-            all_findings.append(
-                Finding(
-                    rule_id=item.rule_id, severity=item.severity, category=item.category,
-                    message=item.message, file_path=item.file_path, line=item.line,
-                    column=item.column, end_line=item.end_line, snippet=item.snippet,
-                    remediation=item.remediation, cwe_id=item.cwe_id, confidence=item.confidence,
-                    taint_hops=item.taint_hops, fingerprint=fp,
-                )
-            )
+            all_findings.append(Finding(
+                rule_id=item.rule_id, severity=item.severity, category=item.category, message=item.message,
+                file_path=item.file_path, line=item.line, column=item.column, end_line=item.end_line,
+                snippet=item.snippet, remediation=item.remediation, cwe_id=item.cwe_id, confidence=item.confidence,
+                taint_hops=item.taint_hops, fingerprint=_compute_finding_hash(item, base_dir),
+                reachability=item.reachability, uncertainty=item.uncertainty,
+                verify_command=item.verify_command, evidence=item.evidence,
+            ))
 
     baseline_path = opts.baseline or str(cfg.get("baseline", "") or "")
     if opts.write_baseline:
-        out_base = Path(opts.write_baseline)
-        payload = {"version": TOOL_VERSION, "fingerprints": sorted({item.fingerprint for item in all_findings})}
-        out_base.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        Path(opts.write_baseline).write_text(json.dumps({"version": TOOL_VERSION, "fingerprints": sorted({item.fingerprint for item in all_findings})}, indent=2) + "\n", encoding="utf-8")
 
     if baseline_path and not opts.write_baseline:
         bp = Path(baseline_path)
@@ -560,26 +598,27 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
         truncated_count = len(all_findings) - opts.max_findings
         all_findings = all_findings[: opts.max_findings]
 
-    report = ScanReport(
-        findings=all_findings,
-        files_scanned=len(targets),
-        suppressed_count=suppressed_total,
-        errors=errors,
-        truncated_count=truncated_count,
-    )
+    report = ScanReport(findings=all_findings, files_scanned=len(targets), suppressed_count=suppressed_total, errors=errors, truncated_count=truncated_count)
 
-    if opts.sarif_out:
-        sarif_doc = build_sarif_report(report, repo_root=base_dir)
+    sarif_doc = build_sarif_report(report, repo_root=base_dir) if (opts.sarif_out or opts.bundle_out or opts.format == "sarif") else None
+    if opts.sarif_out and sarif_doc is not None:
         Path(opts.sarif_out).write_text(sarif_to_json(sarif_doc), encoding="utf-8")
 
-    inv_for_html = None
-    if opts.html_out or opts.format == "html":
-        inv_for_html = build_inventory(targets, root_dir=base_dir, extra_retirements=custom_retirements)
-        html_doc = render_html_report(report, inventory=inv_for_html, repo_root=base_dir)
-        if opts.html_out:
-            Path(opts.html_out).write_text(html_doc, encoding="utf-8")
-    else:
-        html_doc = ""
+    inv_for_extras = build_inventory(targets, root_dir=base_dir, extra_retirements=custom_retirements) if (opts.html_out or opts.bundle_out or opts.format == "html") else None
+    html_doc = render_html_report(report, inventory=inv_for_extras, repo_root=base_dir) if inv_for_extras is not None else ""
+    if opts.html_out:
+        Path(opts.html_out).write_text(html_doc, encoding="utf-8")
+
+    if opts.bundle_out:
+        bdir = Path(opts.bundle_out)
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "report.html").write_text(html_doc, encoding="utf-8")
+        if sarif_doc is not None:
+            (bdir / "report.sarif").write_text(sarif_to_json(sarif_doc), encoding="utf-8")
+        (bdir / "codex-findings.csv").write_text(build_codex_csv(report, repo_root=base_dir), encoding="utf-8")
+        (bdir / "codex-findings.json").write_text(json.dumps(build_codex_findings_json(report, repo_root=base_dir), indent=2) + "\n", encoding="utf-8")
+        if inv_for_extras is not None:
+            (bdir / "ai-bom.md").write_text(format_inventory_markdown(inv_for_extras), encoding="utf-8")
 
     if opts.github_output:
         _write_github_output(opts.github_output, report)
@@ -598,8 +637,8 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
             "truncated_count": report.truncated_count,
             "findings": [item.to_dict() for item in report.findings],
         }, indent=2) + "\n"
-    elif opts.format == "sarif":
-        output_str = sarif_to_json(build_sarif_report(report, repo_root=base_dir))
+    elif opts.format == "sarif" and sarif_doc is not None:
+        output_str = sarif_to_json(sarif_doc)
     elif opts.format == "github":
         output_str = format_github_annotations(report, repo_root=base_dir)
     elif opts.format == "codex-csv":
@@ -626,11 +665,9 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
 
     sys.stdout.write(output_str)
     if opts.verify_codex_schema and opts.format not in ("codex-csv", "codex-json"):
-        all_schema_errs = validate_codex_csv(build_codex_csv(report, repo_root=base_dir)) + validate_codex_findings_json(
-            build_codex_findings_json(report, repo_root=base_dir)
-        )
-        if all_schema_errs:
-            for err_msg in all_schema_errs:
+        all_errs = validate_codex_csv(build_codex_csv(report, repo_root=base_dir)) + validate_codex_findings_json(build_codex_findings_json(report, repo_root=base_dir))
+        if all_errs:
+            for err_msg in all_errs:
                 print(f"codex schema error: {err_msg}", file=sys.stderr)
             return 2
 
@@ -642,7 +679,7 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Dispatch `scan` (default), `inventory`, `audit-mcp`, or `doctor` subcommands."""
+    """Dispatch scan (default), inventory, audit-mcp, lock, verify-lock, diff-reports, or doctor."""
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] in _SUBCOMMANDS:
         sub = raw[0]
@@ -651,6 +688,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_inventory_cli(rest)
         if sub == "audit-mcp":
             return _run_audit_mcp_cli(rest)
+        if sub == "lock":
+            return _run_lock_cli(rest)
+        if sub == "verify-lock":
+            return _run_verify_lock_cli(rest)
+        if sub == "diff-reports":
+            return _run_diff_reports_cli(rest)
         if sub == "doctor":
             return _run_doctor_cli(rest)
         return _run_scan_cli(rest)

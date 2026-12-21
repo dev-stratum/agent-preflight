@@ -2,46 +2,42 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
-## [0.4.0] - 2026-12-20
+## [0.5.0] - 2026-12-21
 
 ### Added
-- **`agent-preflight inventory`**: Offline AI-BOM (Bill of AI Materials) generator in JSON or Markdown listing every model, `ft:` fine-tune, retired endpoint, MCP server, Agent Skill, and the earliest upcoming retirement countdown.
-- **`agent-preflight audit-mcp`**: Offline single- and multi-turn `tools/list` JSON snapshot verifier detecting nested schema/description prompt poisoning and delayed rug-pull drift across turns.
-- **`agent-preflight doctor`**: Self-diagnostics verifying Python version, zero-dependency invariants, rule catalog count, and live Codex Security CSV/JSON schema round-trip checks.
-- **Offline HTML reports** (`--format html` / `--html-out`): Self-contained, zero-CDN, zero-script, strictly escaped HTML report with AI-BOM retirement table and multi-file taint `codeFlows`.
-- **Polyglot cross-file taint summaries** (`import_graph.py`): Extended inter-procedural `FunctionSummary` extraction from Python-only to TypeScript/TSX/JS, Go, and Rust, emitting multi-file `TaintHop` chains.
-- **Fine-tune & image retirements**: Added `ft:<base>:<org>:<suffix>:<id>` base-model resolution and `dall-e-2`/`dall-e-3` (`2026-05-12`) in `rules.py`, plus updated official replacement guidance (`gpt-6.2-sol`, `gpt-6.3-astra`).
-- **`gpt-6.3-astra` persistent-mode guardrail** (`APF008`): Flags unbounded autonomous `persistent` mode calls missing `max_turns`/`max_steps`/`timeout`/`approval_policy`.
-- **Real editor MCP config paths** (`manifest_scanner.py`): Added `.cursor/mcp.json`, `.vscode/mcp.json`, `cline_mcp_settings.json`, `opencode.json` (`"mcp"` key), `.mcp.yaml`, and `.mcp.yml`.
-- **Adoption ergonomics** (`cli.py`): `.gitignore` + `.preflightignore` support, `--only-rules`, `--max-findings`, backward-compatible `scan` subcommand, and opt-in `--allow-model-migrations` for codemods (off by default).
-- Expanded benchmark suite with TS/JS cross-file taint, `ft:` fine-tune, `dall-e-3`, persistent-mode, and real-world hard-negative clean fixtures.
+- **Rule `APF307` — Coding-Agent State & Skill Shield** (`manifest_scanner.py`):
+  - Scans `.claude/settings.json` and `.claude/settings.local.json` for leaked inline secrets inside `permissions.allow` shell commands, wildcard `Bash(*)` / shell allow rules, and missing protective `deny` rules.
+  - Scans `.cursor/rules/*`, `.agents/skills/*`, `.claude/skills/*`, `openclaw.json`, and `.openclaw.json`.
+  - Upgrades `SKILL.md` / `AGENTS.md` / `CLAUDE.md` scanning to detect hidden **HTML comments (`<!-- ... -->`)**, **Unicode Tag smuggling (`U+E0000`–`U+E007F`)**, risky YAML frontmatter `allowed-tools` grants, and named MCP tool hijack patterns.
+- **Coding-Agent Lockfile** (`agent_lock.py`): New `agent-preflight lock` and `agent-preflight verify-lock` subcommands pinning SHA-256 digests of Skills, `AGENTS.md`, `CLAUDE.md`, bundled scripts, agent settings, and MCP configs in `.agent-preflight.lock.json`, plus `--verify-deny-diff <git-ref>` to catch quietly deleted `deny` rules.
+- **Rule `APF308` & 4 New Scanner Languages** (`extra_lang_scanner.py`): Added **Shell/Bash** (`.sh`, `.bash`, skill scripts), **Dockerfile** (`Dockerfile`, `*.Dockerfile`), **Java** (`.java`), and **C#** (`.cs`) security and migration scanning (bringing total coverage to 8 languages + configs/skills/CI).
+- **Expiring Owner Suppressions & Evidence Metadata**: Supports `owner=@team expires=YYYY-MM-DD reason="..."` on inline suppressions (expired suppressions automatically re-fire as errors) and adds `reachability`, `uncertainty`, `evidence`, and `verify_command` across JSON, SARIF properties, and HTML reports.
+- **Report Diff & Offline Audit Bundle**: Added `agent-preflight diff-reports <old.json> <new.json>` and `--bundle-out <dir>` (exports HTML + SARIF + Codex CSV/JSON + AI-BOM Markdown in one command).
+- **Native Zero-Dependency Runtime SDKs**:
+  - `sdks/typescript/` — Erasable strict TypeScript `StreamToolCallGate` & `McpToolFirewall` (`node --test`).
+  - `sdks/go/` — Pure Go stdlib `StreamToolCallGate` & `McpToolFirewall` (`go vet` + `go test`).
+  - `sdks/rust/` — Pure Rust stdlib FIPS 180-4 SHA-256 / RFC 2104 HMAC-SHA256, `StreamToolCallGate`, & `McpToolFirewall` (`cargo test --offline`).
+- Added `sdk-tests` CI job running native TypeScript, Go, and Rust test suites on `ubuntu-latest`.
+- Updated `gpt-live-1` replacement guidance to `gpt-live-1.2` (launched Dec 18, 2026).
 
-### Fixed
-- Fixed `import_graph.py` Python summary extractor so a source call assigned to an unused variable no longer marks a constant-returning helper as tainted.
-- Added Python in-function dict-literal & `**cfg` unpack propagation plus early-return/raise sanitizer narrowing to cut false positives on real-world repositories.
-- Updated `action.yml` with `html-out`, `only-rules`, and `max-findings` inputs.
-- Corrected `match_retired_model` return-tuple docstring in `rules.py`.
+### Changed
+- Expanded `benchmarks/` with Shell, Dockerfile, Java, C#, `.claude/settings.local.json`, and HTML-comment/Unicode-Tag `SKILL.md` fixtures plus clean counterparts.
+- Updated dogfooding across CI and tests to cover `sdks/` with zero findings.
+
+## [0.4.0] - 2026-12-20
+- Added `inventory` (AI-BOM + retirement countdown), `audit-mcp` (multi-turn snapshot verifier), `doctor`, offline HTML reports, polyglot cross-file taint summaries, `ft:` fine-tunes, `dall-e-2`/`3`, `gpt-6.3-astra` persistent mode, editor MCP config paths, `.gitignore`/`.preflightignore`, `--only-rules`, `--max-findings`, and opt-in `--allow-model-migrations`.
 
 ## [0.3.1] - 2026-12-19
-
-### Fixed
-- Added required `identity.anchor` (line-number-independent slug) and deterministic `scanId` (`cs_<24 hex>`) to `codex-json` output to match live `openai/codex-security` `findings.schema.json` v1.0.
-- Aligned `codex-json` / `codex-csv` primary fingerprint identity to exclude line numbers so moving an unchanged finding line preserves `findingId`, `identity.anchor`, and `fingerprints.primary` while updating `occurrenceId`.
-- Corrected validator severity enum from `"info"` to `"informational"` to match the live Codex Security schema.
-- Fixed `codex-security scan import` CLI syntax in `README.md` and `AGENTS.md` to use positional filenames (`codex-security scan import codex-findings.csv` and `codex-security scan import codex-findings.json --json`).
-- Updated `README.md` SARIF upload Action snippet to use `if: ${{ !cancelled() }}`, updated tags, and made the rule catalog heading anchor timeless (`#what-it-checks-23-rules`).
-
-### Added
-- `.github/workflows/release.yml`: Automated, zero-third-party-action GitHub Release workflow on `v*` tags.
+- Added `identity.anchor` + `scanId` + `informational` enum to `codex-json`, fixed `codex-security scan import` positional syntax, and added `.github/workflows/release.yml`.
 
 ## [0.3.0] - 2026-12-19
-- Fixed `codex-csv` 13-column headers, added `APF009` (Anthropic `2026-10-21`), `APF306` (MCP `2026-07-28`), `gpt-6.3-astra`, `structured_data.py`, `clike_lexer.py`, AST/token-span codemods, delayed rug-pull `McpToolFirewall`, hunk-level `--diff`/`--staged`, parent-walk `.preflight.json`, and clean `integrations/` adapters.
+- Fixed `codex-csv` 13-col headers, added `APF009`, `APF306`, `gpt-6.3-astra`, `structured_data.py`, `clike_lexer.py`, AST/token-span codemods, delayed rug-pull `McpToolFirewall`, hunk-level `--diff`/`--staged`, and `integrations/`.
 
 ## [0.2.1] - 2026-12-17
-- Date-aware retirement status, 2025–2027 schedules, cross-file literal constants, benchmarks, `.pre-commit-hooks.yaml`, `.preflight.json`, and `markdown-pr`.
+- Date-aware retirement status, cross-file literal constants, benchmarks, `.pre-commit-hooks.yaml`, `.preflight.json`, and `markdown-pr`.
 
 ## [0.2.0] - 2026-11-30
-- Expanded to 21 rules across Python, TS/TSX/JS, Go, Rust, MCP configs, Skills, and GitHub Actions YAML with intra-procedural taint, codemods, and `McpToolFirewall`.
+- Expanded to 21 rules across Python, TS/TSX/JS, Go, Rust, MCP configs, Skills, and GitHub Actions YAML.
 
 ## [0.1.0] - 2026-11-24
-- Initial release: zero-dependency Python/TS/JS scanner, `StreamToolCallGate`, SARIF 2.1.0, and Composite GitHub Action.
+- Initial zero-dependency release.

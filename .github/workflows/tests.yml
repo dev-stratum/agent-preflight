@@ -51,13 +51,52 @@ jobs:
           python -m agent_preflight
           --fail-on note
           --format text
-          src integrations AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
+          src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
 
-      - name: Verify live Codex Security export schema
+      - name: Run offline doctor and live Codex Security schema checks
         shell: bash
         run: |
+          python -m agent_preflight doctor
           python -m agent_preflight --format codex-json --verify-codex-schema --fail-on none benchmarks/vulnerable > /dev/null
           python -m agent_preflight --format codex-csv --verify-codex-schema --fail-on none benchmarks/vulnerable > /dev/null
+
+  sdk-tests:
+    name: Native SDK tests (TS / Go / Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Test zero-dependency TypeScript SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
+          echo "Node.js version: $(node -v)"
+          if [ "$NODE_MAJOR" -ge 24 ]; then
+            node --test sdks/typescript/test/firewall.test.ts
+          else
+            node --experimental-strip-types --test sdks/typescript/test/firewall.test.ts
+          fi
+
+      - name: Test zero-dependency Go SDK
+        shell: bash
+        working-directory: sdks/go
+        run: |
+          set -euo pipefail
+          go version
+          go vet ./...
+          go test -v ./...
+
+      - name: Test zero-dependency Rust SDK
+        shell: bash
+        working-directory: sdks/rust
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo test --offline
 
   action-smoke-test:
     name: Action smoke / ${{ matrix.os }}
@@ -72,10 +111,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Run composite action on clean integrations
+      - name: Run composite action on clean repository paths
         uses: ./
         with:
-          paths: "src integrations AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows"
+          paths: "src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows"
           format: "sarif"
           sarif-out: "smoke.sarif"
           fail-on: "error"

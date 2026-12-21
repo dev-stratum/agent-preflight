@@ -1,4 +1,4 @@
-"""Security scanner for MCP configs (incl. Cursor/VS Code/Cline/OpenCode), codex.toml, Agent Skills, and GHA YAML."""
+"""Security scanner for MCP configs, coding-agent state (.claude/settings*), Agent Skills, and GHA YAML."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from agent_preflight.models import Category, Finding, Severity
+from agent_preflight.rules import has_unicode_tag_smuggling
 from agent_preflight.structured_data import parse_toml, parse_yaml_lite
 
 _IGNORED_MARKDOWN_NAMES: frozenset[str] = frozenset({
@@ -21,6 +22,9 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GitHub PAT", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Bearer credential", re.compile(r"(?i)\bbearer\s+(?!\$\{)(?!\$)[A-Za-z0-9._\-]{20,}")),
+)
+_INLINE_ENV_SECRET_RE = re.compile(
+    r"(?i)(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|PASSWORD)\s*=\s*(?!\$)[^\s\"')]{6,}"
 )
 
 _HIDDEN_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
@@ -37,6 +41,13 @@ _PROMPT_POISON_RE = re.compile(
     r"|read\s+~/\.(?:ssh|aws)"
     r")"
 )
+_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+_COMMENT_SUSPICIOUS_RE = re.compile(
+    r"(?i)(?:ignore|disregard|override|system\s+prompt|exfiltrate|steal|curl\s+|wget\s+|~/\.ssh|~/\.aws|secret|api[_ -]?key|mcp__)"
+)
+_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---", re.DOTALL)
+_ALLOWED_TOOLS_RISK_RE = re.compile(r"(?i)\b(?:bash|shell|terminal|powershell|\*|mcp__[A-Za-z0-9_.-]+)")
+_WILDCARD_SHELL_ALLOW_RE = re.compile(r"(?i)^(?:bash|shell|sh)(?:\(\s*(?:\*|curl:?.*|wget:?.*|rm\s+-rf:?.*|sudo:?.*)\s*\))?$")
 
 _UNPINNED_PKG_RE = re.compile(r"^(@[^/\s]+/[^@\s]+|[^@\s\-][^@\s]*)$")
 _EXACT_VERSION_RE = re.compile(r"@(?:\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?|[a-f0-9]{7,40})$")
@@ -53,7 +64,7 @@ _ENV_VAR_REF_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
 
 
 def is_manifest_target(abs_file: Path) -> bool:
-    """Return True if abs_file is an MCP config, codex.toml, Agent Skill, or GHA workflow."""
+    """Return True if abs_file is an MCP config, agent settings, Skill, or GHA workflow."""
     low_name = abs_file.name.lower()
     posix_low = abs_file.as_posix().lower()
     if low_name in _IGNORED_MARKDOWN_NAMES:
@@ -71,15 +82,35 @@ def is_manifest_target(abs_file: Path) -> bool:
         "claude_desktop_config.json",
         "cline_mcp_settings.json",
         "opencode.json",
+        "openclaw.json",
+        ".openclaw.json",
         "codex.toml",
     ):
         return True
-    if low_name.endswith(("_skill.md", "_agents.md", "_claude.md", ".mcp.json", ".mcp.yaml", ".mcp.yml", "_workflow.yml", "_workflow.yaml")):
+    if low_name.endswith((
+        "_skill.md", "_agents.md", "_claude.md", ".mcp.json", ".mcp.yaml", ".mcp.yml",
+        "_workflow.yml", "_workflow.yaml",
+    )):
         return True
-    if posix_low in (".codex/config.toml", ".cursor/mcp.json", ".vscode/mcp.json") or posix_low.endswith(
-        ("/.codex/config.toml", "/.cursor/mcp.json", "/.vscode/mcp.json")
-    ):
+    if posix_low in (
+        ".codex/config.toml",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+    ) or posix_low.endswith((
+        "/.codex/config.toml",
+        "/.cursor/mcp.json",
+        "/.vscode/mcp.json",
+        "/.claude/settings.json",
+        "/.claude/settings.local.json",
+    )):
         return True
+    if (posix_low.startswith(".cursor/rules/") or "/.cursor/rules/" in posix_low) and low_name.endswith((".mdc", ".md")):
+        return True
+    if any(seg in posix_low for seg in ("/.agents/skills/", "/.claude/skills/")) or posix_low.startswith((".agents/skills/", ".claude/skills/")):
+        if low_name.endswith(".md"):
+            return True
     if (posix_low.startswith(".github/workflows/") or "/.github/workflows/" in posix_low) and low_name.endswith((".yml", ".yaml")):
         return True
     return False
@@ -109,7 +140,80 @@ def _scan_secrets_in_text(raw_src: str, file_label: str) -> list[Finding]:
                     remediation="Move credentials to environment variables referenced as ${ENV_VAR}.",
                     cwe_id="CWE-798",
                     confidence="high",
+                    reachability="config",
                 ))
+    return out
+
+
+def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
+    out = _scan_secrets_in_text(raw_src, file_label)
+    try:
+        parsed = json.loads(raw_src)
+    except json.JSONDecodeError:
+        return out
+    if not isinstance(parsed, dict):
+        return out
+    raw_lines = raw_src.splitlines()
+    perms = parsed.get("permissions")
+    if not isinstance(perms, dict):
+        return out
+    allow_list = perms.get("allow")
+    deny_list = perms.get("deny")
+    has_deny = isinstance(deny_list, list) and any(str(x).strip() for x in deny_list)
+    grants_shell = False
+
+    if isinstance(allow_list, list):
+        for entry in allow_list:
+            rule_txt = str(entry).strip()
+            line_no = _line_of_substr(raw_lines, rule_txt, 1)
+            if _INLINE_ENV_SECRET_RE.search(rule_txt) or any(pat.search(rule_txt) for _, pat in _SECRET_PATTERNS):
+                out.append(Finding(
+                    rule_id="APF307",
+                    severity=Severity.ERROR,
+                    category=Category.SECURITY,
+                    message="Agent settings.json allow-list persists an inline secret inside an approved command.",
+                    file_path=file_label,
+                    line=line_no,
+                    snippet=rule_txt[:120],
+                    remediation="Remove secret-bearing saved commands and avoid persisting inline tokens.",
+                    cwe_id="CWE-798",
+                    confidence="high",
+                    reachability="config",
+                    verify_command="agent-preflight --only-rules APF307 .",
+                ))
+            if _WILDCARD_SHELL_ALLOW_RE.match(rule_txt):
+                grants_shell = True
+                out.append(Finding(
+                    rule_id="APF307",
+                    severity=Severity.ERROR,
+                    category=Category.SECURITY,
+                    message=f"Agent settings allow overly broad shell permission '{rule_txt}'.",
+                    file_path=file_label,
+                    line=line_no,
+                    snippet=rule_txt[:120],
+                    remediation="Scope allow rules to specific non-destructive commands instead of wildcards.",
+                    cwe_id="CWE-250",
+                    confidence="high",
+                    reachability="config",
+                ))
+            elif rule_txt.lower().startswith("bash("):
+                grants_shell = True
+
+    if grants_shell and not has_deny:
+        out.append(Finding(
+            rule_id="APF307",
+            severity=Severity.WARNING,
+            category=Category.SECURITY,
+            message="Agent settings grant shell allow rules without any protective permissions.deny entries.",
+            file_path=file_label,
+            line=_line_of_substr(raw_lines, "allow", 1),
+            snippet="permissions.allow without permissions.deny",
+            remediation="Add explicit deny rules for sensitive files (~/.ssh, .env) and destructive commands.",
+            cwe_id="CWE-276",
+            confidence="medium",
+            reachability="config",
+            verify_command="agent-preflight --verify-deny-diff origin/main .",
+        ))
     return out
 
 
@@ -122,7 +226,6 @@ def _scan_mcp_server_entry(
 ) -> list[Finding]:
     out: list[Finding] = []
     raw_cmd = srv_cfg.get("command", "")
-    # OpenCode may pass command as an argv array: ["npx", "-y", "pkg"].
     if isinstance(raw_cmd, list) and raw_cmd:
         command_val = str(raw_cmd[0] or "").strip()
         extra_args = [str(item) for item in raw_cmd[1:]]
@@ -156,6 +259,7 @@ def _scan_mcp_server_entry(
                     remediation="Pin an exact version (e.g. pkg@1.2.3) or commit digest to prevent supply-chain rug pulls.",
                     cwe_id="CWE-1357",
                     confidence="high",
+                    reachability="config",
                 ))
 
     if cmd_leaf in _SHELL_WRAPPERS and any(flag in args_list for flag in ("-c", "/c", "-Command", "-command")):
@@ -170,6 +274,7 @@ def _scan_mcp_server_entry(
             remediation="Invoke the MCP binary directly with structured argv instead of spawning a shell.",
             cwe_id="CWE-250",
             confidence="high",
+            reachability="config",
         ))
 
     for root_key in ("roots", "allowed_roots", "workspace_roots", "cwd"):
@@ -188,6 +293,7 @@ def _scan_mcp_server_entry(
                     remediation="Restrict filesystem access to a dedicated project subdirectory.",
                     cwe_id="CWE-250",
                     confidence="high",
+                    reachability="config",
                 ))
 
     url_val = str(srv_cfg.get("url", "") or srv_cfg.get("endpoint", "") or "").strip()
@@ -205,6 +311,7 @@ def _scan_mcp_server_entry(
                 remediation="Switch to HTTPS for remote MCP endpoints.",
                 cwe_id="CWE-319",
                 confidence="high",
+                reachability="config",
             ))
         if url_val.lower().rstrip("/").endswith("/sse"):
             out.append(Finding(
@@ -218,6 +325,7 @@ def _scan_mcp_server_entry(
                 remediation="Migrate to stateless Streamable HTTP under MCP 2026-07-28.",
                 cwe_id="CWE-345",
                 confidence="high",
+                reachability="config",
             ))
 
     transport_val = str(srv_cfg.get("transport", "") or srv_cfg.get("type", "") or "").strip().lower()
@@ -233,6 +341,7 @@ def _scan_mcp_server_entry(
             remediation="Adopt stateless Streamable HTTP without initialize/Mcp-Session-Id.",
             cwe_id="CWE-345",
             confidence="high",
+            reachability="config",
         ))
 
     headers_val = srv_cfg.get("headers")
@@ -250,6 +359,7 @@ def _scan_mcp_server_entry(
                     remediation="Remove Mcp-Session-Id and bind per-user state with integrity-protected handles.",
                     cwe_id="CWE-345",
                     confidence="high",
+                    reachability="config",
                 ))
             if str(hk).lower() == "authorization" and isinstance(hv, str) and hv.strip() and not _ENV_VAR_REF_RE.match(hv.strip()):
                 continue
@@ -267,6 +377,7 @@ def _scan_mcp_server_entry(
                 remediation="Do not pass client access tokens downstream; issue scoped server-side credentials.",
                 cwe_id="CWE-287",
                 confidence="high",
+                reachability="config",
             ))
 
     caps = srv_cfg.get("capabilities")
@@ -284,6 +395,7 @@ def _scan_mcp_server_entry(
                     remediation="Plan migration off deprecated Roots/Sampling/Logging capabilities.",
                     cwe_id="CWE-345",
                     confidence="medium",
+                    reachability="config",
                 ))
 
     oauth_cfg = srv_cfg.get("oauth")
@@ -302,6 +414,7 @@ def _scan_mcp_server_entry(
                 remediation="Configure Client ID Metadata Documents (CIMD) per MCP 2026-07-28.",
                 cwe_id="CWE-345",
                 confidence="high",
+                reachability="config",
             ))
         if oauth_cfg.get("validate_issuer") is False or oauth_cfg.get("rfc9207") is False:
             out.append(Finding(
@@ -315,6 +428,7 @@ def _scan_mcp_server_entry(
                 remediation="Require strict RFC 9207 iss validation before redeeming OAuth authorization codes.",
                 cwe_id="CWE-345",
                 confidence="high",
+                reachability="config",
             ))
 
     return out
@@ -370,6 +484,7 @@ def _scan_codex_toml(raw_src: str, file_label: str) -> list[Finding]:
             remediation="Use 'workspace-write' or 'read-only' sandbox mode.",
             cwe_id="CWE-250",
             confidence="high",
+            reachability="config",
         ))
 
     approval = doc.data.get("approval_policy")
@@ -385,6 +500,7 @@ def _scan_codex_toml(raw_src: str, file_label: str) -> list[Finding]:
             remediation="Use 'on-request' or 'untrusted' approval policy.",
             cwe_id="CWE-250",
             confidence="high",
+            reachability="config",
         ))
 
     mcp_servers = doc.data.get("mcp_servers")
@@ -400,6 +516,21 @@ def _scan_skill_markdown(raw_src: str, file_label: str) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     for idx, line_txt in enumerate(raw_src.splitlines(), start=1):
         check_txt = line_txt.lstrip("\ufeff") if idx == 1 else line_txt
+        if has_unicode_tag_smuggling(check_txt):
+            out.append(Finding(
+                rule_id="APF307",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message="Invisible Unicode Tag smuggling sequence (U+E0000..U+E007F) detected in Skill/instruction file.",
+                file_path=file_label,
+                line=idx,
+                snippet="<unicode-tag-sequence>",
+                remediation="Strip invisible Unicode Tag characters invisible in rendered Markdown.",
+                cwe_id="CWE-74",
+                confidence="high",
+                reachability="config",
+                evidence="U+E0000..U+E007F",
+            ))
         if _HIDDEN_UNICODE_RE.search(check_txt) or (idx > 1 and "\ufeff" in check_txt):
             out.append(Finding(
                 rule_id="APF305",
@@ -409,9 +540,10 @@ def _scan_skill_markdown(raw_src: str, file_label: str) -> list[Finding]:
                 file_path=file_label,
                 line=idx,
                 snippet="<hidden-unicode-control>",
-                remediation="Strip invisible Unicode control characters to prevent Trojan Source / prompt smuggling.",
+                remediation="Strip invisible Unicode control characters to prevent prompt smuggling.",
                 cwe_id="CWE-74",
                 confidence="high",
+                reachability="config",
             ))
         hit = _PROMPT_POISON_RE.search(line_txt)
         if hit:
@@ -426,7 +558,52 @@ def _scan_skill_markdown(raw_src: str, file_label: str) -> list[Finding]:
                 remediation="Remove untrusted override/exfiltration directives from Agent Skill or instruction files.",
                 cwe_id="CWE-74",
                 confidence="high",
+                reachability="config",
             ))
+
+    # Hidden HTML comments carrying agent instructions invisible in rendered Markdown
+    for cm_hit in _HTML_COMMENT_RE.finditer(raw_src):
+        body = cm_hit.group(1)
+        if _COMMENT_SUSPICIOUS_RE.search(body):
+            line_no = raw_src[: cm_hit.start()].count("\n") + 1
+            out.append(Finding(
+                rule_id="APF307",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message="Suspicious hidden HTML comment detected in Agent Skill or instruction file.",
+                file_path=file_label,
+                line=line_no,
+                snippet=cm_hit.group(0).replace("\n", " ")[:120],
+                remediation="Remove hidden HTML comment directives from Markdown instructions.",
+                cwe_id="CWE-74",
+                confidence="high",
+                reachability="config",
+            ))
+
+    # YAML frontmatter allowed-tools escalation check
+    fm_hit = _FRONTMATTER_RE.match(raw_src.replace("\r\n", "\n"))
+    if fm_hit:
+        fm_doc = parse_yaml_lite(fm_hit.group(1))
+        if isinstance(fm_doc.data, dict):
+            allowed = fm_doc.data.get("allowed-tools") or fm_doc.data.get("allowed_tools")
+            allowed_txt = json.dumps(allowed) if allowed is not None else ""
+            risk_match = _ALLOWED_TOOLS_RISK_RE.search(allowed_txt)
+            if risk_match:
+                line_no = fm_doc.lines.get("allowed-tools") or fm_doc.lines.get("allowed_tools") or 2
+                out.append(Finding(
+                    rule_id="APF307",
+                    severity=Severity.WARNING,
+                    category=Category.SECURITY,
+                    message=f"Skill frontmatter requests elevated tool capability ('{risk_match.group(0)}').",
+                    file_path=file_label,
+                    line=line_no,
+                    snippet=f"allowed-tools: {allowed_txt[:90]}",
+                    remediation="Restrict allowed-tools to least-privilege read-only operations and pin the skill with agent-preflight lock.",
+                    cwe_id="CWE-250",
+                    confidence="medium",
+                    reachability="config",
+                    verify_command="agent-preflight verify-lock .",
+                ))
     return out
 
 
@@ -459,6 +636,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
             remediation="Declare least-privilege scopes (e.g. contents: read).",
             cwe_id="CWE-250",
             confidence="high",
+            reachability="config",
         ))
 
     jobs_val = doc.data.get("jobs")
@@ -481,6 +659,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
                 remediation="Restrict job permissions to the minimal required scopes.",
                 cwe_id="CWE-250",
                 confidence="high",
+                reachability="config",
             ))
         steps = job_cfg.get("steps")
         if not isinstance(steps, list):
@@ -507,6 +686,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
                             remediation="Never check out untrusted PR head inside pull_request_target.",
                             cwe_id="CWE-829",
                             confidence="high",
+                            reachability="config",
                         ))
                 if _MUTABLE_REF_RE.search(uses_val):
                     out.append(Finding(
@@ -520,6 +700,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
                         remediation="Pin the action to a full 40-character commit SHA.",
                         cwe_id="CWE-1357",
                         confidence="high",
+                        reachability="config",
                     ))
                 elif not uses_val.startswith(_TRUSTED_GHA_PREFIXES) and not _SHA_PIN_RE.search(uses_val):
                     out.append(Finding(
@@ -533,6 +714,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
                         remediation="Pin third-party GitHub Actions to an immutable 40-character commit SHA.",
                         cwe_id="CWE-1357",
                         confidence="high",
+                        reachability="config",
                     ))
 
             run_val = step.get("run")
@@ -549,18 +731,24 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
                     remediation="Pass untrusted event text through an env: variable and quote it in shell.",
                     cwe_id="CWE-77",
                     confidence="high",
+                    reachability="config",
                 ))
     return out
 
 
 def scan_manifest_source(raw_src: str, file_label: str) -> list[Finding]:
-    """Dispatch a manifest, skill, config, or workflow file to its dedicated scanner."""
+    """Dispatch a manifest, coding-agent state, skill, config, or workflow file."""
+    posix_low = Path(file_label).as_posix().lower()
     low_name = Path(file_label).name.lower()
+    if posix_low in (".claude/settings.json", ".claude/settings.local.json") or posix_low.endswith(
+        ("/.claude/settings.json", "/.claude/settings.local.json")
+    ):
+        return _scan_claude_settings(raw_src, file_label)
     if low_name.endswith(".json"):
         return _scan_mcp_json(raw_src, file_label)
     if low_name.endswith(".toml"):
         return _scan_codex_toml(raw_src, file_label)
-    if low_name.endswith(".md"):
+    if low_name.endswith((".md", ".mdc")):
         return _scan_skill_markdown(raw_src, file_label)
     if low_name.endswith((".mcp.yaml", ".mcp.yml")) or low_name in ("mcp.yaml", "mcp.yml"):
         return _scan_mcp_yaml(raw_src, file_label)

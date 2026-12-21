@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-preflight"
-version = "0.4.0"
-description = "Zero-dependency AI/MCP security, cross-file taint, AI-BOM inventory, AST codemod, and OpenAI/Anthropic migration verification suite."
+version = "0.5.0"
+description = "Zero-dependency AI/MCP security, coding-agent lockfile, polyglot cross-file taint, AI-BOM, AST codemod, and native runtime guardrail suite."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -22,7 +22,8 @@ keywords = [
     "openai",
     "anthropic",
     "codex-security",
-    "migration",
+    "lockfile",
+    "github-actions",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

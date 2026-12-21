@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-TOOL_VERSION = "0.4.0"
+TOOL_VERSION = "0.5.0"
 
 
 class Severity(str, Enum):
@@ -62,7 +62,7 @@ class RuleMetadata:
     default_severity: Severity
     cwe_id: str | None = None
     confidence: str = "medium"
-    help_uri: str = "https://github.com/dev-stratum/agent-preflight#what-it-checks-23-rules"
+    help_uri: str = "https://github.com/dev-stratum/agent-preflight#what-it-checks-25-rules"
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,7 @@ class FunctionSummary:
 
 @dataclass(frozen=True)
 class Finding:
-    """Single diagnostic finding emitted by a scanner."""
+    """Single diagnostic finding carrying evidence, reachability, and verification guidance."""
 
     rule_id: str
     severity: Severity
@@ -96,6 +96,10 @@ class Finding:
     confidence: str = "medium"
     taint_hops: tuple[TaintHop, ...] = ()
     fingerprint: str = ""
+    reachability: str = "direct"
+    uncertainty: str = ""
+    verify_command: str = ""
+    evidence: str = ""
 
     @property
     def resolved_end_line(self) -> int:
@@ -103,6 +107,13 @@ class Finding:
         if self.end_line is None or self.end_line < self.line:
             return self.line
         return self.end_line
+
+    @property
+    def resolved_reachability(self) -> str:
+        """Infer reachability mode if caller left default."""
+        if self.taint_hops and any(h.file_path != self.file_path for h in self.taint_hops):
+            return "cross-file"
+        return self.reachability
 
     def to_dict(self) -> dict[str, object]:
         """Serialize finding into a plain JSON-compatible dictionary."""
@@ -119,6 +130,10 @@ class Finding:
             "remediation": self.remediation,
             "cwe_id": self.cwe_id,
             "confidence": self.confidence,
+            "reachability": self.resolved_reachability,
+            "uncertainty": self.uncertainty,
+            "verify_command": self.verify_command,
+            "evidence": self.evidence or self.snippet,
             "taint_hops": [hop.to_dict() for hop in self.taint_hops],
             "fingerprint": self.fingerprint,
         }
@@ -133,6 +148,7 @@ class ScanReport:
     suppressed_count: int = 0
     errors: list[str] = field(default_factory=list)
     truncated_count: int = 0
+    expired_suppressions: int = 0
 
     @property
     def error_count(self) -> int:

@@ -1,9 +1,10 @@
-"""Unified TS/TSX/JS, Go, and Rust scanner with polyglot cross-file taint support."""
+"""Unified TS/TSX/JS, Go, and Rust scanner with expiring owner suppressions and cross-file taint."""
 
 from __future__ import annotations
 
 import re
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 
 from agent_preflight.clike_lexer import CLikeToken, tokenize_clike
 from agent_preflight.models import Category, Finding, FunctionSummary, Severity, TaintHop
@@ -18,13 +19,16 @@ from agent_preflight.rules import (
     RESPONSES_ONLY_TOOL_MODELS,
     RETIRED_API_ENDPOINTS,
     ULTRAFAST_DOUBLING_DATE,
+    has_unicode_tag_smuggling,
     is_anthropic_model,
     match_retired_model,
     normalize_model_key,
     resolve_retirement_status,
 )
 
-_SUPPRESS_RE = re.compile(r"//\s*preflight:\s*ignore(?:\[([A-Z0-9,\s]+)\])?", re.IGNORECASE)
+_SUPPRESS_RE = re.compile(r"//\s*preflight:\s*ignore(?:\[([A-Z0-9,\s]+)\])?([^\r\n]*)", re.IGNORECASE)
+_OWNER_RE = re.compile(r"\bowner=([^\s]+)", re.IGNORECASE)
+_EXPIRES_RE = re.compile(r"\bexpires=(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _TAINT_PARAM_RE = re.compile(
     r"^(?:path|filePath|file_path|filename|url|targetUrl|target_url|cmd|command|query|body|payload|req|request|userInput|user_input|toolArgs|tool_args|rawTarget)$",
     re.IGNORECASE,
@@ -38,27 +42,50 @@ _HIDDEN_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 _NON_LOOPBACK_HTTP_RE = re.compile(r"(?i)^http://(?!localhost\b|127\.0\.0\.1\b|\[::1\])")
 
 
-def _parse_suppressions(raw_lines: list[str]) -> dict[int, set[str] | None]:
-    suppressed: dict[int, set[str] | None] = {}
+@dataclass(frozen=True)
+class _Suppression:
+    rule_ids: set[str] | None
+    owner: str = ""
+    expires: date | None = None
+
+
+def _parse_suppressions(raw_lines: list[str]) -> dict[int, _Suppression]:
+    suppressed: dict[int, _Suppression] = {}
     for idx, line_txt in enumerate(raw_lines, start=1):
         hit = _SUPPRESS_RE.search(line_txt)
         if not hit:
             continue
         raw_ids = hit.group(1)
-        if raw_ids:
-            suppressed[idx] = {part.strip().upper() for part in raw_ids.split(",") if part.strip()}
-        else:
-            suppressed[idx] = None
+        tail = hit.group(2) or ""
+        ids = {part.strip().upper() for part in raw_ids.split(",") if part.strip()} if raw_ids else None
+        owner_hit = _OWNER_RE.search(tail)
+        exp_hit = _EXPIRES_RE.search(tail)
+        exp_date: date | None = None
+        if exp_hit:
+            try:
+                exp_date = date.fromisoformat(exp_hit.group(1))
+            except ValueError:
+                exp_date = None
+        suppressed[idx] = _Suppression(
+            rule_ids=ids,
+            owner=owner_hit.group(1) if owner_hit else "",
+            expires=exp_date,
+        )
     return suppressed
 
 
-def _is_suppressed(suppressed: dict[int, set[str] | None], line_no: int, rule_id: str) -> bool:
+def _check_suppression(suppressed: dict[int, _Suppression], line_no: int, rule_id: str, today: date) -> tuple[bool, str]:
     for cand in (line_no, line_no - 1):
-        if cand in suppressed:
-            entry = suppressed[cand]
-            if entry is None or rule_id in entry:
-                return True
-    return False
+        entry = suppressed.get(cand)
+        if entry is None:
+            continue
+        if entry.rule_ids is not None and rule_id not in entry.rule_ids:
+            continue
+        if entry.expires is not None and today > entry.expires:
+            owner_txt = f" (owner={entry.owner})" if entry.owner else ""
+            return (False, f" [EXPIRED suppression on {entry.expires.isoformat()}{owner_txt}]")
+        return (True, "")
+    return (False, "")
 
 
 def _match_brace_end(tokens: list[CLikeToken], open_idx: int) -> int:
@@ -90,11 +117,8 @@ def _skip_rust_test_ranges(tokens: list[CLikeToken]) -> set[int]:
     i = 0
     while i < len(tokens) - 4:
         if (
-            tokens[i].value == "#"
-            and tokens[i + 1].value == "["
-            and tokens[i + 2].value == "cfg"
-            and tokens[i + 3].value == "("
-            and tokens[i + 4].value == "test"
+            tokens[i].value == "#" and tokens[i + 1].value == "["
+            and tokens[i + 2].value == "cfg" and tokens[i + 3].value == "(" and tokens[i + 4].value == "test"
         ):
             j = i + 5
             while j < len(tokens) and tokens[j].value != "{":
@@ -209,6 +233,7 @@ def scan_clike_source(
     reference_date: date | None = None,
 ) -> tuple[list[Finding], int]:
     """Scan TS/TSX/JS, Go, or Rust code and return (findings, suppressed_count)."""
+    today = reference_date if reference_date is not None else datetime.now(timezone.utc).date()
     raw_lines = raw_src.splitlines()
     suppressed_map = _parse_suppressions(raw_lines)
     findings: list[Finding] = []
@@ -228,15 +253,18 @@ def scan_clike_source(
         taint_hops: tuple[TaintHop, ...] = (),
     ) -> None:
         nonlocal suppressed_count
-        if _is_suppressed(suppressed_map, line_no, rule_id):
+        is_sup, exp_note = _check_suppression(suppressed_map, line_no, rule_id, today)
+        if is_sup:
             suppressed_count += 1
             return
+        final_sev = Severity.ERROR if exp_note else sev
         snippet = raw_lines[line_no - 1].strip()[:120] if 1 <= line_no <= len(raw_lines) else ""
+        reach = "cross-file" if any(h.file_path != file_label for h in taint_hops) else "direct"
         findings.append(Finding(
             rule_id=rule_id,
-            severity=sev,
+            severity=final_sev,
             category=cat,
-            message=msg,
+            message=msg + exp_note,
             file_path=file_label,
             line=max(1, line_no),
             column=max(1, col),
@@ -245,6 +273,9 @@ def scan_clike_source(
             cwe_id=cwe,
             confidence=conf,
             taint_hops=taint_hops,
+            reachability=reach,
+            verify_command=f"python -m agent_preflight --only-rules {rule_id} .",
+            evidence=snippet,
         ))
 
     tokens = tokenize_clike(raw_src, lang=lang)
@@ -281,6 +312,8 @@ def scan_clike_source(
         if tok.kind == "STR":
             sval = tok.str_value
             prev_is_cmp = i > 0 and tokens[i - 1].value in ("==", "!=", "===", "!==")
+            if has_unicode_tag_smuggling(sval):
+                emit("APF307", Severity.ERROR, Category.SECURITY, "Invisible Unicode Tag sequence (U+E0000..U+E007F) in string literal.", tok.line, "Remove invisible Unicode Tag characters.", col=tok.col, cwe="CWE-74")
             if _HIDDEN_UNICODE_RE.search(sval):
                 emit("APF305", Severity.ERROR, Category.SECURITY, "Hidden bidirectional or zero-width Unicode character in string literal.", tok.line, "Remove invisible Unicode characters.", col=tok.col, cwe="CWE-74")
             for label, pat in _SECRET_PATTERNS:
@@ -288,7 +321,7 @@ def scan_clike_source(
                     emit("APF302", Severity.ERROR, Category.SECURITY, f"Hardcoded {label} detected in source.", tok.line, "Load secrets from environment variables.", col=tok.col, cwe="CWE-798")
             for ep, (ep_date, ep_msg) in RETIRED_API_ENDPOINTS.items():
                 if ep in sval:
-                    status, sev, _days = resolve_retirement_status(ep_date, reference_date)
+                    status, sev, _days = resolve_retirement_status(ep_date, today)
                     emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", tok.line, ep_msg, col=tok.col)
             if not prev_is_cmp and sval.strip().lower() == "mcp-session-id":
                 emit("APF306", Severity.WARNING, Category.SECURITY, "Deprecated 'Mcp-Session-Id' header used (removed in MCP 2026-07-28).", tok.line, "Use stateless MCP requests with HMAC-bound state handles.", col=tok.col, cwe="CWE-345")
@@ -350,7 +383,7 @@ def scan_clike_source(
             if model_idx is not None and model_idx < end_b:
                 model_val = _resolve_str_tok(tokens[model_idx], str_env)
                 if model_val is not None:
-                    hit = match_retired_model(model_val, extra_retirements=extra_retirements, reference_date=reference_date)
+                    hit = match_retired_model(model_val, extra_retirements=extra_retirements, reference_date=today)
                     if hit is not None:
                         _key, sunset_iso, status, repl_note, sev, delta_days = hit
                         timing = f"shut down on {sunset_iso}" if status == "shutdown" else f"retires in {delta_days}d ({sunset_iso})"
@@ -409,7 +442,7 @@ def scan_clike_source(
                             elif st_v == "ultrafast" and model_norm in GPT63_MODELS:
                                 emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra rejects service_tier='ultrafast'.", tokens[st_i].line, "Switch to service_tier: 'fast'.", col=tokens[st_i].col)
                             elif st_v == "ultrafast" and model_norm.startswith("gpt-6.2"):
-                                status, _s, days = resolve_retirement_status(ULTRAFAST_DOUBLING_DATE, reference_date)
+                                status, _s, days = resolve_retirement_status(ULTRAFAST_DOUBLING_DATE, today)
                                 emit("APF007", Severity.ERROR if status == "shutdown" else Severity.WARNING, Category.MIGRATION, f"GPT-6.2 ultrafast doubles 3x->6x on 2027-03-01 ({days}d).", tokens[st_i].line, "Switch to service_tier: 'fast' or 'auto'.", col=tokens[st_i].col)
 
                     if has_responses_ctx:
@@ -456,7 +489,6 @@ def scan_clike_source(
                     if rhs.kind == "IDENT" and rhs.value in tainted_vars:
                         tainted_vars[mt.value] = tainted_vars[rhs.value]
 
-                # Direct intra-procedural sinks
                 if lang == "js" and mt.value in ("exec", "execSync", "spawnSync") and m + 2 < b_end and tokens[m + 1].value == "(":
                     arg_end = _match_paren_end(tokens, m + 1)
                     for a in range(m + 2, arg_end):
@@ -507,7 +539,6 @@ def scan_clike_source(
                             emit("APF201", Severity.ERROR, Category.SECURITY, "Tainted input reaches Command::new.", mt.line, "Allowlist command executables and validate args.", col=mt.col, cwe="CWE-78", taint_hops=hops)
                             break
 
-                # Cross-file / inter-procedural taint sinks from ProjectSymbolGraph
                 if mt.kind == "IDENT" and mt.value in summaries and m + 1 < b_end and tokens[m + 1].value == "(":
                     cal_sum = summaries[mt.value]
                     arg_end = _match_paren_end(tokens, m + 1)
@@ -525,18 +556,7 @@ def scan_clike_source(
                                     TaintHop(cal_sum.file_path, sink_line, sink_label, "sink"),
                                 )
                                 cwe = {"APF201": "CWE-78", "APF202": "CWE-94", "APF203": "CWE-22", "APF204": "CWE-918"}.get(rule_id)
-                                emit(
-                                    rule_id,
-                                    Severity.ERROR,
-                                    Category.SECURITY,
-                                    f"Cross-file taint flows via '{mt.value}()' into '{sink_label}'.",
-                                    mt.line,
-                                    f"Sanitize argument before calling '{mt.value}()' or validate inside callee.",
-                                    col=mt.col,
-                                    cwe=cwe,
-                                    conf="high",
-                                    taint_hops=cf_hops,
-                                )
+                                emit(rule_id, Severity.ERROR, Category.SECURITY, f"Cross-file taint flows via '{mt.value}()' into '{sink_label}'.", mt.line, f"Sanitize argument before calling '{mt.value}()' or validate inside callee.", col=mt.col, cwe=cwe, taint_hops=cf_hops)
                                 break
 
     if lang == "js" and "fetch(" in raw_src and "signal" not in raw_src and "abortsignal" not in raw_low:
