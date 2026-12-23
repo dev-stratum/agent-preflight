@@ -1,4 +1,4 @@
-"""Command-line entry point (scan, inventory, audit-mcp, lock, verify-lock, diff-reports, doctor)."""
+"""Command-line entry point (scan, posture, inventory, audit-mcp, lock, verify-lock, diff-reports, doctor)."""
 
 from __future__ import annotations
 
@@ -19,19 +19,26 @@ from agent_preflight.agent_lock import (
     check_deleted_deny_rules,
     verify_lockfile,
 )
+from agent_preflight.attack_chains import correlate_attack_chains, format_attack_chains_markdown
 from agent_preflight.codemod import run_codemods
+from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
 from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source
 from agent_preflight.html_report import render_html_report
 from agent_preflight.import_graph import ProjectSymbolGraph
-from agent_preflight.inventory import build_inventory, format_inventory_markdown
+from agent_preflight.inventory import InventoryReport, build_inventory, format_inventory_markdown
 from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source
 from agent_preflight.mcp_audit import audit_mcp_snapshots, format_mcp_audit_markdown
 from agent_preflight.models import TOOL_VERSION, Category, Finding, ScanReport, Severity
+from agent_preflight.owasp_asi import compute_asi_posture, format_asi_markdown, map_rule_to_asi
 from agent_preflight.polyglot_scanner import scan_clike_source
 from agent_preflight.py_scanner import scan_python_source
 from agent_preflight.report_diff import diff_scan_reports, format_report_diff_markdown
-from agent_preflight.rules import MODEL_RETIREMENTS, RULES, has_unicode_tag_smuggling, resolve_retirement_status
-from agent_preflight.stream_gate import McpPolicyError, McpToolFirewall
+from agent_preflight.rules import (
+    MODEL_RETIREMENTS,
+    RULES,
+    has_unicode_tag_smuggling,
+    resolve_retirement_status,
+)
 from agent_preflight.sarif import (
     build_codex_csv,
     build_codex_findings_json,
@@ -42,6 +49,7 @@ from agent_preflight.sarif import (
     validate_codex_csv,
     validate_codex_findings_json,
 )
+from agent_preflight.stream_gate import McpPolicyError, McpToolFirewall
 
 _PY_EXTS: frozenset[str] = frozenset({".py"})
 _JS_EXTS: frozenset[str] = frozenset({".ts", ".tsx", ".js", ".mjs", ".cjs"})
@@ -53,7 +61,7 @@ _SKIP_DIRS: frozenset[str] = frozenset({
 })
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _SUBCOMMANDS: frozenset[str] = frozenset({
-    "scan", "inventory", "audit-mcp", "lock", "verify-lock", "diff-reports", "doctor",
+    "scan", "posture", "inventory", "audit-mcp", "lock", "verify-lock", "diff-reports", "doctor",
 })
 
 
@@ -222,6 +230,94 @@ def _parse_custom_retirements(raw_cfg: object) -> dict[str, tuple[str, str, str]
     return parsed
 
 
+def _execute_scan(
+    targets: list[Path],
+    base_dir: Path,
+    custom_retirements: dict[str, tuple[str, str, str]],
+    *,
+    disabled: set[str] | None = None,
+    only_rules: set[str] | None = None,
+    hunk_filter: dict[str, set[int]] | None = None,
+    verify_deny_diff: str = "",
+) -> ScanReport:
+    dis = disabled or set()
+    only = only_rules or set()
+    graph = ProjectSymbolGraph.build(targets, root_dir=base_dir)
+    all_findings: list[Finding] = []
+    suppressed_total = 0
+    errors: list[str] = []
+
+    if verify_deny_diff:
+        deny_hits, deny_err = check_deleted_deny_rules(base_dir, verify_deny_diff)
+        if deny_err is not None:
+            errors.append(deny_err)
+        for dh in deny_hits:
+            removed_raw = dh.get("removed_deny_rules")
+            removed_list = [str(x) for x in removed_raw] if isinstance(removed_raw, list) else []
+            all_findings.append(Finding(
+                rule_id="APF307",
+                severity=Severity.ERROR,
+                category=Category.SECURITY,
+                message=f"Protective permissions.deny rule(s) removed vs {verify_deny_diff}: {', '.join(removed_list)}.",
+                file_path=str(dh.get("file", ".claude/settings.json")),
+                line=1,
+                snippet="permissions.deny deleted",
+                remediation="Restore removed deny rules unless explicitly approved by security owners.",
+                cwe_id="CWE-276",
+                confidence="high",
+                reachability="config",
+            ))
+
+    for tgt in targets:
+        try:
+            raw_src = tgt.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"{tgt.as_posix()}: {exc}")
+            continue
+        file_label = tgt.as_posix()
+        ext = tgt.suffix.lower()
+        file_findings: list[Finding] = []
+        file_suppressed = 0
+        str_vars, num_vars, callee_sums = graph.resolve_for_file(tgt)
+
+        if ext in _PY_EXTS:
+            file_findings, file_suppressed = scan_python_source(raw_src, file_label, initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
+        elif ext in _JS_EXTS:
+            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="js", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
+        elif ext in _GO_EXTS:
+            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="go", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
+        elif ext in _RS_EXTS:
+            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="rs", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
+        elif is_extra_lang_target(tgt):
+            file_findings = scan_extra_language_source(raw_src, file_label, extra_retirements=custom_retirements)
+        elif is_manifest_target(tgt):
+            file_findings = scan_manifest_source(raw_src, file_label)
+
+        suppressed_total += file_suppressed
+        for item in file_findings:
+            if item.rule_id in dis or (only and item.rule_id not in only):
+                continue
+            if hunk_filter is not None:
+                try:
+                    rel_p = tgt.resolve().relative_to(base_dir.resolve()).as_posix()
+                except ValueError:
+                    rel_p = file_label
+                changed_lines = hunk_filter.get(rel_p, set())
+                if not any(ln in changed_lines for ln in range(item.line, item.resolved_end_line + 1)):
+                    continue
+            all_findings.append(Finding(
+                rule_id=item.rule_id, severity=item.severity, category=item.category, message=item.message,
+                file_path=item.file_path, line=item.line, column=item.column, end_line=item.end_line,
+                snippet=item.snippet, remediation=item.remediation, cwe_id=item.cwe_id, confidence=item.confidence,
+                taint_hops=item.taint_hops, fingerprint=_compute_finding_hash(item, base_dir),
+                reachability=item.reachability, uncertainty=item.uncertainty,
+                verify_command=item.verify_command, evidence=item.evidence,
+            ))
+
+    all_findings.sort(key=lambda f: (f.file_path, f.line, f.rule_id, f.column))
+    return ScanReport(findings=all_findings, files_scanned=len(targets), suppressed_count=suppressed_total, errors=errors)
+
+
 def _format_text(report: ScanReport, base_dir: Path) -> str:
     lines: list[str] = []
     for item in report.findings:
@@ -253,16 +349,54 @@ def _write_github_output(out_file: str, report: ScanReport) -> None:
         handle.write("\n".join(entries) + "\n")
 
 
-def _run_inventory_cli(raw_args: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(prog="agent-preflight inventory")
+def _run_posture_cli(raw_args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agent-preflight posture")
     parser.add_argument("paths", nargs="*", default=["."])
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--exclude", default="")
-    parser.add_argument("--reference-date", default="")
+    parser.add_argument("--fail-below", type=int, default=0)
+    parser.add_argument("--no-config", action="store_true", help="Ignore .preflight.json discovery.")
     opts = parser.parse_args(raw_args)
 
     cwd = Path.cwd().resolve()
-    cfg, cfg_root = _load_project_config(cwd)
+    cfg: dict[str, object]
+    cfg_root: Path | None
+    cfg, cfg_root = ({}, None) if opts.no_config else _load_project_config(cwd)
+    base_dir = cfg_root if cfg_root is not None else cwd
+    raw_cfg_excl = cfg.get("exclude", [])
+    excludes: list[str] = [str(x) for x in raw_cfg_excl] if isinstance(raw_cfg_excl, list) else []
+    if opts.exclude:
+        excludes.extend([seg.strip() for seg in opts.exclude.split(",") if seg.strip()])
+    custom_ret = _parse_custom_retirements(cfg.get("custom_retirements"))
+
+    targets = _collect_targets(opts.paths, base_dir, excludes, _load_ignore_patterns(base_dir))
+    report = _execute_scan(targets, base_dir, custom_ret)
+    chains = correlate_attack_chains(report, repo_root=base_dir)
+    posture = compute_asi_posture(report, chain_count=len(chains))
+
+    if opts.format == "json":
+        payload = posture.to_dict()
+        payload["files_scanned"] = report.files_scanned
+        payload["attack_chains"] = [ch.to_dict() for ch in chains]
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    else:
+        sys.stdout.write(format_asi_markdown(posture) + "\n" + format_attack_chains_markdown(chains))
+    return 1 if opts.fail_below > 0 and posture.score < opts.fail_below else 0
+
+
+def _run_inventory_cli(raw_args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agent-preflight inventory")
+    parser.add_argument("paths", nargs="*", default=["."])
+    parser.add_argument("--format", choices=("markdown", "json", "cyclonedx"), default="markdown")
+    parser.add_argument("--exclude", default="")
+    parser.add_argument("--reference-date", default="")
+    parser.add_argument("--no-config", action="store_true", help="Ignore .preflight.json discovery.")
+    opts = parser.parse_args(raw_args)
+
+    cwd = Path.cwd().resolve()
+    cfg: dict[str, object]
+    cfg_root: Path | None
+    cfg, cfg_root = ({}, None) if opts.no_config else _load_project_config(cwd)
     base_dir = cfg_root if cfg_root is not None else cwd
     raw_cfg_excl = cfg.get("exclude", [])
     excludes: list[str] = [str(x) for x in raw_cfg_excl] if isinstance(raw_cfg_excl, list) else []
@@ -281,7 +415,13 @@ def _run_inventory_cli(raw_args: Sequence[str]) -> int:
 
     targets = _collect_targets(opts.paths, base_dir, excludes, ignore_pats)
     inv = build_inventory(targets, root_dir=base_dir, extra_retirements=custom_ret, reference_date=ref_date)
-    sys.stdout.write(json.dumps(inv.to_dict(), indent=2) + "\n" if opts.format == "json" else format_inventory_markdown(inv))
+    if opts.format == "cyclonedx":
+        cdx = build_cyclonedx_aibom(inv, repo_root=base_dir)
+        sys.stdout.write(json.dumps(cdx, indent=2) + "\n")
+    elif opts.format == "json":
+        sys.stdout.write(json.dumps(inv.to_dict(), indent=2) + "\n")
+    else:
+        sys.stdout.write(format_inventory_markdown(inv))
     return 0
 
 
@@ -310,8 +450,7 @@ def _run_lock_cli(raw_args: Sequence[str]) -> int:
     out_file = Path(opts.out) if Path(opts.out).is_absolute() else (base_dir / opts.out)
     out_file.write_bytes((json.dumps(lock_doc, indent=2) + "\n").encode("utf-8"))
     entries = lock_doc.get("entries")
-    count = len(entries) if isinstance(entries, dict) else 0
-    print(f"Wrote {count} integrity hash(es) to {out_file.as_posix()}.")
+    print(f"Wrote {len(entries) if isinstance(entries, dict) else 0} integrity hash(es) to {out_file.as_posix()}.")
     return 0
 
 
@@ -343,8 +482,7 @@ def _run_verify_lock_cli(raw_args: Sequence[str]) -> int:
     if opts.format == "json":
         sys.stdout.write(json.dumps(res.to_dict(), indent=2) + "\n")
     else:
-        status_txt = "OK" if res.ok else "DRIFT DETECTED"
-        sys.stdout.write(f"Lock verification: {status_txt} (modified={len(res.modified)}, added={len(res.added)}, removed={len(res.removed)})\n")
+        sys.stdout.write(f"Lock verification: {'OK' if res.ok else 'DRIFT DETECTED'} (modified={len(res.modified)}, added={len(res.added)}, removed={len(res.removed)})\n")
         for item in res.modified:
             sys.stdout.write(f"  MODIFIED: {item}\n")
         for item in res.added:
@@ -388,13 +526,9 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
     )
     csv_errs = validate_codex_csv(build_codex_csv(sample))
     json_errs = validate_codex_findings_json(build_codex_findings_json(sample))
-    upcoming: list[tuple[int, str, str]] = []
-    for m_id, (sunset_iso, _repl, _note) in MODEL_RETIREMENTS.items():
-        status, _sev, days = resolve_retirement_status(sunset_iso)
-        if status != "shutdown":
-            upcoming.append((days, sunset_iso, m_id))
-    upcoming.sort()
-    next_ret = {"model": upcoming[0][2], "date": upcoming[0][1], "days": upcoming[0][0]} if upcoming else None
+    cdx_errs = validate_cyclonedx_aibom(build_cyclonedx_aibom(InventoryReport(files_scanned=0)))
+    owasp_asi_ok = all(bool(map_rule_to_asi(rid)) for rid in RULES)
+
     tag_parity_ok = has_unicode_tag_smuggling("a" + chr(0xE0041)) and not has_unicode_tag_smuggling("clean")
     fw_check = McpToolFirewall(allowed_issuer="https://auth.example.com")
     issuer_parity_ok = False
@@ -406,7 +540,15 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
             issuer_parity_ok = True
     except McpPolicyError:
         issuer_parity_ok = False
-    ok = py_ok and py_typed_ok and not csv_errs and not json_errs and tag_parity_ok and issuer_parity_ok
+
+    upcoming: list[tuple[int, str, str]] = []
+    for m_id, (sunset_iso, _repl, _note) in MODEL_RETIREMENTS.items():
+        status, _sev, days = resolve_retirement_status(sunset_iso)
+        if status != "shutdown":
+            upcoming.append((days, sunset_iso, m_id))
+    upcoming.sort()
+    next_ret = {"model": upcoming[0][2], "date": upcoming[0][1], "days": upcoming[0][0]} if upcoming else None
+    ok = py_ok and py_typed_ok and not csv_errs and not json_errs and not cdx_errs and owasp_asi_ok and tag_parity_ok and issuer_parity_ok
     payload: dict[str, object] = {
         "version": TOOL_VERSION,
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
@@ -416,6 +558,8 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
         "tracked_retirements": len(MODEL_RETIREMENTS),
         "codex_csv_schema_ok": not csv_errs,
         "codex_json_schema_ok": not json_errs,
+        "cyclonedx_schema_ok": not cdx_errs,
+        "owasp_asi_coverage_ok": owasp_asi_ok,
         "unicode_tag_parity_ok": tag_parity_ok,
         "oauth_issuer_parity_ok": issuer_parity_ok,
         "next_upcoming_retirement": next_ret,
@@ -430,8 +574,8 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
             f"  Python: {payload['python']} (supported={py_ok})\n"
             f"  py.typed LF: {py_typed_ok}\n"
             f"  Rules loaded: {len(RULES)} | Retirements tracked: {len(MODEL_RETIREMENTS)}\n"
-            f"  Codex CSV schema OK: {not csv_errs} | Codex JSON schema OK: {not json_errs}\n"
-            f"  Firewall parity: UnicodeTags={tag_parity_ok} | RFC9207={issuer_parity_ok}\n"
+            f"  Codex CSV OK: {not csv_errs} | Codex JSON OK: {not json_errs} | CycloneDX 1.6 OK: {not cdx_errs}\n"
+            f"  OWASP ASI 2026 coverage: {owasp_asi_ok} | UnicodeTags={tag_parity_ok} | RFC9207={issuer_parity_ok}\n"
             f"  Next upcoming retirement: {next_txt}\n"
         )
     return 0 if ok else 2
@@ -440,7 +584,7 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
 def _build_scan_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-preflight",
-        description="Unified zero-dependency AI/MCP security, lockfile, taint, AI-BOM, and migration suite.",
+        description="Zero-dependency AI/MCP security, OWASP ASI posture, attack-chain, CycloneDX AI-BOM, and migration suite.",
     )
     parser.add_argument("paths", nargs="*", default=["."])
     parser.add_argument("--version", action="version", version=f"agent-preflight {TOOL_VERSION}")
@@ -448,7 +592,7 @@ def _build_scan_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fail-on", choices=("error", "warning", "note", "none"), default=None)
     parser.add_argument("--sarif-out", default="")
     parser.add_argument("--html-out", default="")
-    parser.add_argument("--bundle-out", default="", help="Write HTML, SARIF, Codex CSV/JSON, and AI-BOM Markdown into a directory.")
+    parser.add_argument("--bundle-out", default="", help="Write all 7 offline audit artifacts into a directory.")
     parser.add_argument("--github-output", default="")
     parser.add_argument("--baseline", default="")
     parser.add_argument("--write-baseline", default="")
@@ -458,18 +602,21 @@ def _build_scan_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-findings", type=int, default=0)
     parser.add_argument("--diff", default="")
     parser.add_argument("--staged", action="store_true")
-    parser.add_argument("--verify-deny-diff", default="", help="Flag removed .claude/settings*.json deny rules compared to git ref.")
+    parser.add_argument("--verify-deny-diff", default="")
     parser.add_argument("--fix", action="store_true")
     parser.add_argument("--fix-dry-run", action="store_true")
     parser.add_argument("--allow-model-migrations", action="store_true")
     parser.add_argument("--verify-codex-schema", action="store_true")
+    parser.add_argument("--no-config", action="store_true", help="Ignore .preflight.json discovery.")
     return parser
 
 
 def _run_scan_cli(raw_args: Sequence[str]) -> int:
     opts = _build_scan_parser().parse_args(raw_args)
     cwd = Path.cwd().resolve()
-    cfg, cfg_root = _load_project_config(cwd)
+    cfg: dict[str, object]
+    cfg_root: Path | None
+    cfg, cfg_root = ({}, None) if opts.no_config else _load_project_config(cwd)
     base_dir = cfg_root if cfg_root is not None else cwd
 
     fail_on = str(opts.fail_on if opts.fail_on is not None else cfg.get("fail_on", "error")).lower()
@@ -512,81 +659,15 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
         print(f"{'Applied' if opts.fix else 'Previewed'} {sum(p.changes for p in patches)} edit(s) across {len(patches)} file(s).", file=sys.stderr)
         return 0
 
-    graph = ProjectSymbolGraph.build(targets, root_dir=base_dir)
-    all_findings: list[Finding] = []
-    suppressed_total = 0
-    errors: list[str] = []
-
-    if opts.verify_deny_diff:
-        deny_hits, deny_err = check_deleted_deny_rules(base_dir, opts.verify_deny_diff)
-        if deny_err is not None:
-            errors.append(deny_err)
-        for dh in deny_hits:
-            removed_raw = dh.get("removed_deny_rules")
-            removed_list = [str(x) for x in removed_raw] if isinstance(removed_raw, list) else []
-            all_findings.append(Finding(
-                rule_id="APF307",
-                severity=Severity.ERROR,
-                category=Category.SECURITY,
-                message=f"Protective permissions.deny rule(s) removed vs {opts.verify_deny_diff}: {', '.join(removed_list)}.",
-                file_path=str(dh.get("file", ".claude/settings.json")),
-                line=1,
-                snippet="permissions.deny deleted",
-                remediation="Restore removed deny rules unless explicitly approved by security owners.",
-                cwe_id="CWE-276",
-                confidence="high",
-                reachability="config",
-            ))
-
-    for tgt in targets:
-        try:
-            raw_src = tgt.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            errors.append(f"{tgt.as_posix()}: {exc}")
-            continue
-        file_label = tgt.as_posix()
-        ext = tgt.suffix.lower()
-        file_findings: list[Finding] = []
-        file_suppressed = 0
-        str_vars, num_vars, callee_sums = graph.resolve_for_file(tgt)
-
-        if ext in _PY_EXTS:
-            file_findings, file_suppressed = scan_python_source(raw_src, file_label, initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
-        elif ext in _JS_EXTS:
-            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="js", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
-        elif ext in _GO_EXTS:
-            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="go", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
-        elif ext in _RS_EXTS:
-            file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="rs", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
-        elif is_extra_lang_target(tgt):
-            file_findings = scan_extra_language_source(raw_src, file_label, extra_retirements=custom_retirements)
-        elif is_manifest_target(tgt):
-            file_findings = scan_manifest_source(raw_src, file_label)
-
-        suppressed_total += file_suppressed
-        for item in file_findings:
-            if item.rule_id in disabled or (only_rules and item.rule_id not in only_rules):
-                continue
-            if hunk_filter is not None:
-                try:
-                    rel_p = tgt.resolve().relative_to(base_dir.resolve()).as_posix()
-                except ValueError:
-                    rel_p = file_label
-                changed_lines = hunk_filter.get(rel_p, set())
-                if not any(ln in changed_lines for ln in range(item.line, item.resolved_end_line + 1)):
-                    continue
-            all_findings.append(Finding(
-                rule_id=item.rule_id, severity=item.severity, category=item.category, message=item.message,
-                file_path=item.file_path, line=item.line, column=item.column, end_line=item.end_line,
-                snippet=item.snippet, remediation=item.remediation, cwe_id=item.cwe_id, confidence=item.confidence,
-                taint_hops=item.taint_hops, fingerprint=_compute_finding_hash(item, base_dir),
-                reachability=item.reachability, uncertainty=item.uncertainty,
-                verify_command=item.verify_command, evidence=item.evidence,
-            ))
+    report = _execute_scan(
+        targets, base_dir, custom_retirements,
+        disabled=disabled, only_rules=only_rules, hunk_filter=hunk_filter,
+        verify_deny_diff=opts.verify_deny_diff,
+    )
 
     baseline_path = opts.baseline or str(cfg.get("baseline", "") or "")
     if opts.write_baseline:
-        Path(opts.write_baseline).write_text(json.dumps({"version": TOOL_VERSION, "fingerprints": sorted({item.fingerprint for item in all_findings})}, indent=2) + "\n", encoding="utf-8")
+        Path(opts.write_baseline).write_text(json.dumps({"version": TOOL_VERSION, "fingerprints": sorted({item.fingerprint for item in report.findings})}, indent=2) + "\n", encoding="utf-8")
 
     if baseline_path and not opts.write_baseline:
         bp = Path(baseline_path)
@@ -597,30 +678,34 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
                 loaded_b = json.loads(bp.read_text(encoding="utf-8"))
                 known_fps = set(loaded_b.get("fingerprints", [])) if isinstance(loaded_b, dict) else set()
                 kept: list[Finding] = []
-                for item in all_findings:
+                for item in report.findings:
                     if item.fingerprint in known_fps:
-                        suppressed_total += 1
+                        report.suppressed_count += 1
                     else:
                         kept.append(item)
-                all_findings = kept
+                report.findings = kept
             except (OSError, json.JSONDecodeError) as exc:
                 print(f"agent-preflight error: invalid baseline '{baseline_path}': {exc}", file=sys.stderr)
                 return 2
 
-    all_findings.sort(key=lambda f: (f.file_path, f.line, f.rule_id, f.column))
-    truncated_count = 0
-    if opts.max_findings > 0 and len(all_findings) > opts.max_findings:
-        truncated_count = len(all_findings) - opts.max_findings
-        all_findings = all_findings[: opts.max_findings]
+    if opts.max_findings > 0 and len(report.findings) > opts.max_findings:
+        report.truncated_count = len(report.findings) - opts.max_findings
+        report.findings = report.findings[: opts.max_findings]
 
-    report = ScanReport(findings=all_findings, files_scanned=len(targets), suppressed_count=suppressed_total, errors=errors, truncated_count=truncated_count)
+    need_rich = bool(opts.html_out or opts.bundle_out or opts.format in ("html", "json"))
+    chains = correlate_attack_chains(report, repo_root=base_dir) if need_rich else []
+    posture = compute_asi_posture(report, chain_count=len(chains)) if need_rich else None
 
     sarif_doc = build_sarif_report(report, repo_root=base_dir) if (opts.sarif_out or opts.bundle_out or opts.format == "sarif") else None
     if opts.sarif_out and sarif_doc is not None:
         Path(opts.sarif_out).write_text(sarif_to_json(sarif_doc), encoding="utf-8")
 
     inv_for_extras = build_inventory(targets, root_dir=base_dir, extra_retirements=custom_retirements) if (opts.html_out or opts.bundle_out or opts.format == "html") else None
-    html_doc = render_html_report(report, inventory=inv_for_extras, repo_root=base_dir) if inv_for_extras is not None else ""
+    html_doc = (
+        render_html_report(report, inventory=inv_for_extras, chains=chains, posture=posture, repo_root=base_dir)
+        if inv_for_extras is not None
+        else ""
+    )
     if opts.html_out:
         Path(opts.html_out).write_text(html_doc, encoding="utf-8")
 
@@ -634,6 +719,9 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
         (bdir / "codex-findings.json").write_text(json.dumps(build_codex_findings_json(report, repo_root=base_dir), indent=2) + "\n", encoding="utf-8")
         if inv_for_extras is not None:
             (bdir / "ai-bom.md").write_text(format_inventory_markdown(inv_for_extras), encoding="utf-8")
+            (bdir / "aibom.cdx.json").write_text(json.dumps(build_cyclonedx_aibom(inv_for_extras, repo_root=base_dir), indent=2) + "\n", encoding="utf-8")
+        if posture is not None:
+            (bdir / "owasp-asi-scorecard.md").write_text(format_asi_markdown(posture) + "\n" + format_attack_chains_markdown(chains), encoding="utf-8")
 
     if opts.github_output:
         _write_github_output(opts.github_output, report)
@@ -642,6 +730,11 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
     if opts.format == "text":
         output_str = _format_text(report, base_dir)
     elif opts.format == "json":
+        enriched_findings: list[dict[str, object]] = []
+        for item in report.findings:
+            entry = item.to_dict()
+            entry["owasp_asi"] = list(map_rule_to_asi(item.rule_id))
+            enriched_findings.append(entry)
         output_str = json.dumps({
             "version": TOOL_VERSION,
             "files_scanned": report.files_scanned,
@@ -650,7 +743,10 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
             "note_count": report.note_count,
             "suppressed_count": report.suppressed_count,
             "truncated_count": report.truncated_count,
-            "findings": [item.to_dict() for item in report.findings],
+            "owasp_asi_score": posture.score if posture is not None else 100,
+            "owasp_asi_grade": posture.grade if posture is not None else "A",
+            "attack_chains": [ch.to_dict() for ch in chains],
+            "findings": enriched_findings,
         }, indent=2) + "\n"
     elif opts.format == "sarif" and sarif_doc is not None:
         output_str = sarif_to_json(sarif_doc)
@@ -686,19 +782,21 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
                 print(f"codex schema error: {err_msg}", file=sys.stderr)
             return 2
 
-    if errors:
-        for err_msg in errors:
+    if report.errors:
+        for err_msg in report.errors:
             print(f"agent-preflight error: {err_msg}", file=sys.stderr)
         return 2
     return 1 if report.has_failures(fail_on) else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Dispatch scan (default), inventory, audit-mcp, lock, verify-lock, diff-reports, or doctor."""
+    """Dispatch scan (default), posture, inventory, audit-mcp, lock, verify-lock, diff-reports, or doctor."""
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] in _SUBCOMMANDS:
         sub = raw[0]
         rest = raw[1:]
+        if sub == "posture":
+            return _run_posture_cli(rest)
         if sub == "inventory":
             return _run_inventory_cli(rest)
         if sub == "audit-mcp":

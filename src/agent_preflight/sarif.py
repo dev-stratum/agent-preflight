@@ -1,4 +1,4 @@
-"""SARIF 2.1.0, live openai/codex-security CSV/JSON exporters, schema validators, and PR markdown."""
+"""SARIF 2.1.0 (with OWASP ASI tags), live openai/codex-security CSV/JSON exporters, and PR markdown."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from agent_preflight.models import TOOL_VERSION, Finding, ScanReport, Severity
+from agent_preflight.owasp_asi import map_rule_to_asi
 from agent_preflight.rules import RULES
 
 SARIF_VERSION = "2.1.0"
@@ -112,12 +113,14 @@ def _security_severity(item: Finding) -> str:
 
 
 def build_sarif_report(report: ScanReport, repo_root: Path | None = None) -> dict[str, object]:
-    """Build a SARIF 2.1.0 report including multi-file codeFlows and reachability metadata."""
+    """Build a SARIF 2.1.0 report including multi-file codeFlows and OWASP ASI 2026 tags."""
     rules_out: list[dict[str, object]] = []
     for meta in sorted(RULES.values(), key=lambda r: r.rule_id):
         tags = ["ai", "agent-preflight", meta.category.value]
         if meta.cwe_id:
             tags.append(f"external/cwe/{meta.cwe_id.lower()}")
+        for asi_id in map_rule_to_asi(meta.rule_id):
+            tags.append(f"external/owasp-asi/{asi_id.lower()}")
         rules_out.append({
             "id": meta.rule_id,
             "name": meta.name,
@@ -156,6 +159,7 @@ def build_sarif_report(report: ScanReport, repo_root: Path | None = None) -> dic
                 "security-severity": _security_severity(item),
                 "confidence": item.confidence,
                 "cwe": item.cwe_id or "",
+                "owasp_asi": list(map_rule_to_asi(item.rule_id)),
                 "reachability": item.resolved_reachability,
                 "uncertainty": item.uncertainty,
                 "verify_command": item.verify_command,

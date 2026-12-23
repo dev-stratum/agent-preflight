@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-preflight"
-version = "0.5.4"
-description = "Zero-dependency AI/MCP security, coding-agent lockfile, polyglot cross-file taint, AI-BOM, AST codemod, and native runtime guardrail suite."
+version = "0.5.5"
+description = "Zero-dependency AI/MCP security, OWASP Agentic Top 10 (2026) posture, attack-chain correlation, CycloneDX 1.6 AI-BOM, coding-agent lockfile, cross-file taint, AST codemods, and native TS/Go/Rust runtime guardrails."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,6 +14,8 @@ authors = [{ name = "dev-stratum" }]
 keywords = [
     "ai-security",
     "ai-bom",
+    "cyclonedx",
+    "owasp-agentic",
     "mcp",
     "sarif",
     "static-analysis",

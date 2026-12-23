@@ -1,4 +1,4 @@
-"""Unified zero-dependency AI/MCP security, lockfile, taint, AI-BOM, and runtime guardrail suite."""
+"""Unified zero-dependency AI/MCP security, OWASP ASI, attack-chain, CycloneDX, and runtime guardrail suite."""
 
 from __future__ import annotations
 
@@ -10,7 +10,14 @@ from agent_preflight.agent_lock import (
     is_lockable_agent_file,
     verify_lockfile,
 )
+from agent_preflight.attack_chains import (
+    AttackChain,
+    ChainStep,
+    correlate_attack_chains,
+    format_attack_chains_markdown,
+)
 from agent_preflight.codemod import CodemodPatch, run_codemods, transform_source
+from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
 from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source
 from agent_preflight.html_report import render_html_report
 from agent_preflight.import_graph import ProjectSymbolGraph
@@ -35,6 +42,15 @@ from agent_preflight.models import (
     ScanReport,
     Severity,
     TaintHop,
+)
+from agent_preflight.owasp_asi import (
+    ASI_CATALOG,
+    RULE_TO_ASI_MAP,
+    AsiCategoryStatus,
+    AsiPosture,
+    compute_asi_posture,
+    format_asi_markdown,
+    map_rule_to_asi,
 )
 from agent_preflight.report_diff import (
     ReportDiffResult,
@@ -88,15 +104,20 @@ from agent_preflight.structured_data import (
 __version__ = TOOL_VERSION
 
 __all__ = [
+    "ASI_CATALOG",
+    "AttackChain",
+    "AsiCategoryStatus",
+    "AsiPosture",
+    "CLAUDE_HAIKU_55_CLIFF_THRESHOLD",
     "CODEX_CSV_HEADERS",
     "CODEX_FINDINGS_SCHEMA_URL",
-    "CLAUDE_HAIKU_55_CLIFF_THRESHOLD",
     "CONTEXT_CLIFF_TOKEN_THRESHOLD",
-    "DEPRECATED_ANTHROPIC_BETAS",
-    "DEPRECATED_MCP_METHODS",
     "Category",
+    "ChainStep",
     "CodemodPatch",
     "DEFAULT_LOCKFILE_NAME",
+    "DEPRECATED_ANTHROPIC_BETAS",
+    "DEPRECATED_MCP_METHODS",
     "Finding",
     "FunctionSummary",
     "InventoryReport",
@@ -108,6 +129,7 @@ __all__ = [
     "ModelUsage",
     "ProjectSymbolGraph",
     "RULES",
+    "RULE_TO_ASI_MAP",
     "ReportDiffResult",
     "RuleMetadata",
     "SAFE_AUTO_MODEL_MIGRATIONS",
@@ -127,12 +149,17 @@ __all__ = [
     "audit_mcp_snapshots",
     "build_codex_csv",
     "build_codex_findings_json",
+    "build_cyclonedx_aibom",
     "build_inventory",
     "build_lockfile",
     "build_sarif_report",
     "check_deleted_deny_rules",
+    "compute_asi_posture",
+    "correlate_attack_chains",
     "diff_scan_reports",
     "extract_finetune_base_model",
+    "format_asi_markdown",
+    "format_attack_chains_markdown",
     "format_inventory_markdown",
     "format_markdown_pr",
     "format_mcp_audit_markdown",
@@ -144,6 +171,7 @@ __all__ = [
     "is_anthropic_model",
     "is_extra_lang_target",
     "is_lockable_agent_file",
+    "map_rule_to_asi",
     "parse_toml",
     "parse_yaml_lite",
     "render_html_report",
@@ -154,5 +182,6 @@ __all__ = [
     "transform_source",
     "validate_codex_csv",
     "validate_codex_findings_json",
+    "validate_cyclonedx_aibom",
     "verify_lockfile",
 ]

@@ -58,8 +58,8 @@ jobs:
         shell: bash
         run: |
           python -m agent_preflight doctor
-          python -m agent_preflight --format codex-json --verify-codex-schema --fail-on none benchmarks/vulnerable > /dev/null
-          python -m agent_preflight --format codex-csv --verify-codex-schema --fail-on none benchmarks/vulnerable > /dev/null
+          python -m agent_preflight --no-config --format codex-json --verify-codex-schema --fail-on none benchmarks/vulnerable > /dev/null
+          python -m agent_preflight --no-config --format codex-csv --verify-codex-schema --fail-on none benchmarks/vulnerable > /dev/null
 
   sdk-tests:
     name: Native SDK tests (TS / Go / Rust)

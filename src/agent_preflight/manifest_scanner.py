@@ -1,4 +1,4 @@
-"""Security scanner for MCP configs, coding-agent state (.claude/settings*), Agent Skills, and GHA YAML."""
+"""Security scanner for MCP configs, coding-agent state, codex/requirements.toml, Skills, and GHA YAML."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ _ENV_VAR_REF_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
 
 
 def is_manifest_target(abs_file: Path) -> bool:
-    """Return True if abs_file is an MCP config, agent settings, Skill, or GHA workflow."""
+    """Return True if abs_file is an MCP config, Codex TOML, agent settings, Skill, or GHA workflow."""
     low_name = abs_file.name.lower()
     posix_low = abs_file.as_posix().lower()
     if low_name in _IGNORED_MARKDOWN_NAMES:
@@ -85,6 +85,7 @@ def is_manifest_target(abs_file: Path) -> bool:
         "openclaw.json",
         ".openclaw.json",
         "codex.toml",
+        "requirements.toml",
     ):
         return True
     if low_name.endswith((
@@ -94,12 +95,14 @@ def is_manifest_target(abs_file: Path) -> bool:
         return True
     if posix_low in (
         ".codex/config.toml",
+        ".codex/requirements.toml",
         ".cursor/mcp.json",
         ".vscode/mcp.json",
         ".claude/settings.json",
         ".claude/settings.local.json",
     ) or posix_low.endswith((
         "/.codex/config.toml",
+        "/.codex/requirements.toml",
         "/.cursor/mcp.json",
         "/.vscode/mcp.json",
         "/.claude/settings.json",
@@ -145,6 +148,20 @@ def _scan_secrets_in_text(raw_src: str, file_label: str) -> list[Finding]:
     return out
 
 
+def _collect_deny_read_values(node: object) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if str(k).lower() == "deny_read" and isinstance(v, list):
+                found.extend(str(item).strip() for item in v if str(item).strip())
+            else:
+                found.extend(_collect_deny_read_values(v))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_collect_deny_read_values(item))
+    return found
+
+
 def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     try:
@@ -162,7 +179,7 @@ def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
                 rule_id="APF307",
                 severity=Severity.WARNING,
                 category=Category.SECURITY,
-                message="CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1 disables fail-closed safeguards in headless runs.",
+                message="Disables Claude Code fail-closed unchecked-actions safeguard in headless runs.",
                 file_path=file_label,
                 line=_line_of_substr(raw_lines, "CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", 1),
                 snippet="fail-open unchecked-actions opt-out (enabled)",
@@ -255,12 +272,7 @@ def _scan_mcp_server_entry(
 
     cmd_leaf = Path(command_val).name.lower() if command_val else ""
     if cmd_leaf in ("npx", "uvx", "pipx", "bunx"):
-        pkg_candidate = ""
-        for arg in args_list:
-            if arg.startswith("-"):
-                continue
-            pkg_candidate = arg
-            break
+        pkg_candidate = next((arg for arg in args_list if not arg.startswith("-")), "")
         if pkg_candidate:
             is_latest = pkg_candidate.lower().endswith("@latest")
             is_pinned = bool(_EXACT_VERSION_RE.search(pkg_candidate)) or "==" in pkg_candidate
@@ -483,13 +495,14 @@ def _scan_mcp_yaml(raw_src: str, file_label: str) -> list[Finding]:
     return out
 
 
-def _scan_codex_toml(raw_src: str, file_label: str) -> list[Finding]:
+def _scan_codex_toml(raw_src: str, file_label: str, *, is_requirements: bool = False) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     doc = parse_toml(raw_src)
     raw_lines = raw_src.splitlines()
 
     sandbox_mode = doc.data.get("sandbox_mode")
-    if isinstance(sandbox_mode, str) and sandbox_mode.strip().lower() == "danger-full-access":
+    sandbox_low = sandbox_mode.strip().lower() if isinstance(sandbox_mode, str) else ""
+    if sandbox_low == "danger-full-access":
         out.append(Finding(
             rule_id="APF303",
             severity=Severity.ERROR,
@@ -519,6 +532,44 @@ def _scan_codex_toml(raw_src: str, file_label: str) -> list[Finding]:
             confidence="high",
             reachability="config",
         ))
+
+    # OpenAI Codex Security Cookbook (Dec 2026): read-only does NOT hide .env / SSH / AWS / kube files
+    # unless deny_read rules are explicitly configured in requirements.toml or permission profiles.
+    should_check_deny_read = (
+        is_requirements
+        or sandbox_low in ("read-only", "workspace-write")
+        or "permissions" in doc.data
+        or "profiles" in doc.data
+    )
+    if should_check_deny_read:
+        deny_entries = _collect_deny_read_values(doc.data)
+        joined_deny = " ".join(deny_entries).lower()
+        missing_targets = [
+            label for label, needle in (
+                (".env", ".env"),
+                ("SSH keys (id_*)", "id_"),
+                ("AWS creds (.aws)", ".aws"),
+                ("kubeconfig (.kube)", ".kube"),
+            )
+            if needle not in joined_deny
+        ]
+        if missing_targets:
+            out.append(Finding(
+                rule_id="APF307",
+                severity=Severity.WARNING,
+                category=Category.SECURITY,
+                message=(
+                    f"{Path(file_label).name} omits deny_read rules for {', '.join(missing_targets)} "
+                    "(Codex read-only mode does not block secret reads by default)."
+                ),
+                file_path=file_label,
+                line=doc.lines.get("sandbox_mode", 1),
+                snippet="missing deny_read patterns",
+                remediation="Add deny_read = ['**/.env*', '**/id_*', '**/.aws/**', '**/.kube/**'] in requirements.toml or permission profiles.",
+                cwe_id="CWE-276",
+                confidence="high",
+                reachability="config",
+            ))
 
     mcp_servers = doc.data.get("mcp_servers")
     if isinstance(mcp_servers, dict):
@@ -578,7 +629,6 @@ def _scan_skill_markdown(raw_src: str, file_label: str) -> list[Finding]:
                 reachability="config",
             ))
 
-    # Hidden HTML comments carrying agent instructions invisible in rendered Markdown
     for cm_hit in _HTML_COMMENT_RE.finditer(raw_src):
         body = cm_hit.group(1)
         if _COMMENT_SUSPICIOUS_RE.search(body):
@@ -597,7 +647,6 @@ def _scan_skill_markdown(raw_src: str, file_label: str) -> list[Finding]:
                 reachability="config",
             ))
 
-    # YAML frontmatter allowed-tools escalation check
     fm_hit = _FRONTMATTER_RE.match(raw_src.replace("\r\n", "\n"))
     if fm_hit:
         fm_doc = parse_yaml_lite(fm_hit.group(1))
@@ -664,7 +713,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
                 rule_id="APF307",
                 severity=Severity.WARNING,
                 category=Category.SECURITY,
-                message="Workflow sets CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1, disabling fail-closed checks.",
+                message="Workflow disables Claude Code fail-closed unchecked-actions safeguard.",
                 file_path=file_label,
                 line=_line_of_substr(raw_lines, "CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", 1),
                 snippet="fail-open unchecked-actions opt-out (enabled)",
@@ -673,6 +722,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
                 confidence="high",
                 reachability="config",
             ))
+
     jobs_val = doc.data.get("jobs")
     if not isinstance(jobs_val, dict):
         return out
@@ -771,7 +821,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
 
 
 def scan_manifest_source(raw_src: str, file_label: str) -> list[Finding]:
-    """Dispatch a manifest, coding-agent state, skill, config, or workflow file."""
+    """Dispatch a manifest, coding-agent state, Codex TOML, skill, or workflow file."""
     posix_low = Path(file_label).as_posix().lower()
     low_name = Path(file_label).name.lower()
     if posix_low in (".claude/settings.json", ".claude/settings.local.json") or posix_low.endswith(
@@ -781,7 +831,7 @@ def scan_manifest_source(raw_src: str, file_label: str) -> list[Finding]:
     if low_name.endswith(".json"):
         return _scan_mcp_json(raw_src, file_label)
     if low_name.endswith(".toml"):
-        return _scan_codex_toml(raw_src, file_label)
+        return _scan_codex_toml(raw_src, file_label, is_requirements=(low_name == "requirements.toml"))
     if low_name.endswith((".md", ".mdc")):
         return _scan_skill_markdown(raw_src, file_label)
     if low_name.endswith((".mcp.yaml", ".mcp.yml")) or low_name in ("mcp.yaml", "mcp.yml"):
