@@ -717,7 +717,7 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
                             file_path=file_label,
                             line=uses_line,
                             snippet=ref_val[:120],
-                            remediation="Never check out untrusted PR head inside pull_request_target.",
+                            remediation="Never check out untrusted PR head inside pull_request_target (GitHub also restricts pull_request_target on public repos by default since Dec 2, 2026).",
                             cwe_id="CWE-829",
                             confidence="high",
                             reachability="config",

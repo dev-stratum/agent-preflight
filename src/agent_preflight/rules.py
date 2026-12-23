@@ -80,6 +80,7 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "whisper-1": ("2027-02-26", "gpt-live-transcribe", "Audio transcription retires Feb 26, 2027; migrate to gpt-live-transcribe or gpt-transcribe."),
     "gpt-4o-transcribe": ("2027-02-26", "gpt-live-transcribe", "Audio transcription retires Feb 26, 2027; migrate to gpt-live-transcribe or gpt-transcribe."),
     "gpt-4o-mini-transcribe": ("2027-02-26", "gpt-transcribe", "Audio transcription retires Feb 26, 2027; migrate to gpt-transcribe."),
+    "gpt-4o-transcribe-diarize": ("2027-02-26", "gpt-live-transcribe", "Audio diarization retires Feb 26, 2027; verify diarized_json parity before migrating to gpt-live-transcribe or gpt-transcribe."),
     "gpt-5.1": ("2027-04-01", "gpt-6.2-astra", "Retires Apr 1, 2027."),
     "gpt-5.3-codex": ("2027-04-01", "gpt-6.2-sol", "Retires Apr 1, 2027."),
     "gpt-5.4-nano": ("2027-04-01", "gpt-6-luna", "Retires Apr 1, 2027."),
@@ -123,6 +124,7 @@ SAFE_AUTO_MODEL_MIGRATIONS: dict[str, str] = {
 DEPRECATED_ANTHROPIC_BETAS: dict[str, str] = {
     "files-api-2025-04-14": "Files API left beta on 2026-08-19; remove this anthropic-beta header.",
     "skills-2025-10-02": "Skills API left beta on 2026-08-19; remove this anthropic-beta header.",
+    "ce-plugins-2026-09-01": "Plugins API left beta on 2026-12-14; drop header and check content_scan.reason hyphen-to-underscore changes.",
 }
 
 ALWAYS_ON_THINKING_CLAUDE_PREFIXES: tuple[str, ...] = (
@@ -135,6 +137,7 @@ RETIRED_API_ENDPOINTS: dict[str, tuple[str, str]] = {
     "/v1/threads": ("2026-08-26", "Migrate to Responses API conversations/previous_response_id."),
     "/v1/prompts": ("2026-11-30", "Migrate to versioned developer messages or Responses API."),
     "/v1/evals": ("2026-11-30", "Migrate to an external evaluation harness."),
+    "/v1/audio/translations": ("2027-02-26", "Migrate to Realtime translation sessions."),
 }
 
 RESPONSES_ONLY_TOOL_MODELS: frozenset[str] = frozenset({

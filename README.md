@@ -43,13 +43,13 @@ All 4 runtimes ship clean, tested, zero-external-dependency implementations of *
 ## Installation
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.2
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.3
 ```
 
 Or run as a GitHub Composite Action:
 
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.5.2
+- uses: dev-stratum/agent-preflight@v0.5.3
   with:
     paths: "."
     format: "sarif"
@@ -96,7 +96,7 @@ agent-preflight doctor
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.5.2
+    rev: v0.5.3
     hooks:
       - id: agent-preflight
 ```

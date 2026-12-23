@@ -501,6 +501,8 @@ def scan_clike_source(
                                 tt_i = _find_obj_prop(tokens, th_i, th_end, "type")
                                 if tt_i is not None and tt_i < th_end and _resolve_str_tok(tokens[tt_i], str_env) == "disabled":
                                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Thinking is always on for '{model_val}'; thinking.type='disabled' fails.", tokens[tt_i].line, "Remove thinking: { type: 'disabled' }.", col=tokens[tt_i].col)
+                                if _find_obj_prop(tokens, th_i, th_end, "budget_tokens") is not None or (tt_i is not None and tt_i < th_end and _resolve_str_tok(tokens[tt_i], str_env) == "enabled"):
+                                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"Legacy thinking.budget_tokens / type='enabled' returns HTTP 400 on '{model_val}'.", tokens[th_i].line, "Remove legacy thinking flags and tune output_config.effort.", col=tokens[th_i].col)
                         for tok_k in ("max_input_tokens", "context_window", "max_tokens"):
                             tk_h = _find_obj_prop(tokens, i, end_b, tok_k)
                             if tk_h is not None and tk_h < end_b and model_norm.startswith("claude-haiku-5-5"):

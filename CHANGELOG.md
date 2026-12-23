@@ -2,6 +2,15 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.3] - 2026-12-23
+
+### Added
+- Added `gpt-4o-transcribe-diarize` (with `diarized_json` parity note) and `/v1/audio/translations` (`2027-02-26`) to OpenAI retirement tracking.
+- Added `ce-plugins-2026-09-01` (left beta Dec 14, 2026, noting `content_scan.reason` hyphen-to-underscore change) to `DEPRECATED_ANTHROPIC_BETAS`.
+- Extended `claude-opus-5-6` / `claude-sonnet-5-6` checks (`APF009`) in Python and TS/JS to catch legacy `thinking: {"type": "enabled", "budget_tokens": ...}` HTTP 400s and emit a `NOTE` when `output_config` is used (validate parsed JSON server-side).
+- Updated `APF304` `pull_request_target` remediation to note GitHub's Dec 2, 2026 default restriction on public repositories.
+- Added targeted regression tests in `tests/test_v053_dec23_updates.py`.
+
 ## [0.5.2] - 2026-12-21
 
 ### Fixed

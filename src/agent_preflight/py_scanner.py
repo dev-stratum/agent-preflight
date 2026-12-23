@@ -517,7 +517,11 @@ def scan_python_source(
             if model_val is not None and is_always_on_thinking_claude(model_val) and isinstance(thinking_node, ast.Dict):
                 tmap = _dict_str_key_map(thinking_node)
                 if "type" in tmap and _resolve_str(tmap["type"], local_str) == "disabled":
-                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"Thinking is always on for '{model_val}'; thinking={{'type': 'disabled'}} fails.", merged_lines.get("thinking", call_node.lineno), "Remove thinking={'type': 'disabled'} and tune reasoning effort instead.")
+                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"Thinking is always on for '{model_val}'; thinking={{'type': 'disabled'}} fails.", merged_lines.get("thinking", call_node.lineno), "Remove thinking={'type': 'disabled'} and tune output_config.effort instead.")
+                if "budget_tokens" in tmap or ("type" in tmap and _resolve_str(tmap["type"], local_str) == "enabled"):
+                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"Legacy thinking={{'type': 'enabled', 'budget_tokens': ...}} returns HTTP 400 on '{model_val}'.", merged_lines.get("thinking", call_node.lineno), "Remove legacy thinking flags and tune output_config.effort instead.")
+            if model_val is not None and is_always_on_thinking_claude(model_val) and "output_config" in merged_vals:
+                emit("APF009", Severity.NOTE, Category.MIGRATION, f"Structured outputs on '{model_val}' no longer guarantee strict schema match.", merged_lines.get("output_config", call_node.lineno), "Validate parsed JSON against your schema server-side.", conf="high")
             msgs_node = merged_vals.get("messages")
             if isinstance(msgs_node, ast.List) and msgs_node.elts:
                 elts = msgs_node.elts
