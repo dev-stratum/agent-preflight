@@ -66,7 +66,7 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "gpt-5-mini": ("2026-12-11", "gpt-6.1-terra", "Shut down Dec 11, 2026."),
     "gpt-5-nano": ("2026-12-11", "gpt-6-luna", "Shut down Dec 11, 2026."),
     "tts-1": ("2027-01-06", "gpt-realtime-2.1-mini", "Not a drop-in rename: replacement requires Realtime API."),
-    "tts-1-hd": ("2027-01-06", "gpt-realtime-2.1", "Not a drop-in rename: replacement requires Realtime API."),
+    "tts-1-hd": ("2027-01-06", "gpt-realtime-2.1-mini", "Not a drop-in rename: replacement requires Realtime API."),
     "gpt-4o-mini-tts": ("2027-01-06", "gpt-realtime-2.1-mini", "Not a drop-in rename: replacement requires Realtime API."),
     "gpt-4o": ("2027-01-14", "gpt-6.2-astra", "Migrate to Responses API."),
     "gpt-4o-mini": ("2027-01-14", "gpt-6-luna", "Note: gpt-6-luna does not support fine-tuning."),
@@ -94,8 +94,8 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "claude-3-5-haiku-20241022": ("2026-02-19", "claude-haiku-4-5", "Retired Feb 19, 2026."),
     "claude-3-7-sonnet": ("2026-02-19", "claude-sonnet-5-5", "Retired Feb 19, 2026."),
     "claude-3-7-sonnet-20250219": ("2026-02-19", "claude-sonnet-5-5", "Retired Feb 19, 2026."),
-    "claude-3-haiku": ("2026-04-19", "claude-haiku-4-5", "Retired Apr 19, 2026."),
-    "claude-3-haiku-20240307": ("2026-04-19", "claude-haiku-4-5", "Retired Apr 19, 2026."),
+    "claude-3-haiku": ("2026-04-20", "claude-haiku-4-5", "Retired Apr 20, 2026."),
+    "claude-3-haiku-20240307": ("2026-04-20", "claude-haiku-4-5", "Retired Apr 20, 2026."),
     "claude-opus-4": ("2026-06-15", "claude-opus-5-5", "Retired Jun 15, 2026."),
     "claude-opus-4-20250514": ("2026-06-15", "claude-opus-5-5", "Retired Jun 15, 2026."),
     "claude-sonnet-4": ("2026-06-15", "claude-sonnet-5-5", "Retired Jun 15, 2026."),
@@ -108,6 +108,7 @@ MODEL_RETIREMENTS: dict[str, tuple[str, str, str]] = {
     "claude-opus-4-5-20251101": ("2027-01-22", "claude-opus-5-6", "Deprecated Nov 23, 2026; retires Jan 22, 2027 (note: Opus 5.6 requires 30-day retention unless ZDR-eligible; use claude-opus-5-5 for stricter ZDR)."),
 }
 
+# Note: Opt-in codemods conservatively target claude-*-5-5 to preserve stricter ZDR retention.
 SAFE_AUTO_MODEL_MIGRATIONS: dict[str, str] = {
     "gpt-4o": "gpt-6.2-astra",
     "gpt-4o-mini": "gpt-6-luna",

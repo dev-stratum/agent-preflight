@@ -2,6 +2,20 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.2] - 2026-12-21
+
+### Fixed
+- **Full 4-runtime `McpToolFirewall` parity**: Added invisible Unicode Tag smuggling (`U+E0000`–`U+E007F`) scanning and RFC 9207 `validate_oauth_issuer()` (`allowed_issuer`) to Python `src/agent_preflight/stream_gate.py`, matching the TypeScript, Go, and Rust SDKs.
+- Corrected `claude-3-haiku-20240307` / `claude-3-haiku` retirement date to `2026-04-20` (matching official Anthropic docs).
+- Corrected `tts-1-hd` recommended replacement to `gpt-realtime-2.1-mini` (matching official OpenAI deprecations table).
+- Clarified why opt-in `SAFE_AUTO_MODEL_MIGRATIONS` targets `claude-*-5-5` (stricter ZDR retention) while advisory notices mention `claude-opus-5-6` / `claude-sonnet-5-6`.
+- Restored the `Pre-commit Hook` section in `README.md` matching `.pre-commit-hooks.yaml`, synchronized `0.5.2` across Python, TypeScript, Rust, and `README.md`, and eliminated the `APF307` self-hit in `manifest_scanner.py` / `py_scanner.py`.
+
+### Added
+- **Official `gpt-6.3-astra` `reasoning.experimental.persistent` checks (Python + TS/JS)**: Validates `deadline="24h"`, warns when the hosted `clock` tool is missing, flags conflicting `effort`/`reasoning_effort`, and checks turn/time/approval bounds (`APF003` / `APF008`).
+- Expanded `agent-preflight doctor` to self-verify Unicode Tag smuggling and RFC 9207 issuer parity.
+- Added cross-repo version-synchronization and parity regression tests (`tests/test_v052_parity_and_fixes.py`).
+
 ## [0.5.1] - 2026-12-21
 
 ### Fixed

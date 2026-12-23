@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping
 
+from agent_preflight.rules import has_unicode_tag_smuggling
+
 _TERMINAL_CHAT_FINISHES: frozenset[str] = frozenset({"tool_calls", "stop", "function_call"})
 _TERMINAL_RESPONSES_TYPES: frozenset[str] = frozenset({"response.completed", "response.done"})
 _TERMINAL_ANTHROPIC_TYPES: frozenset[str] = frozenset({"message_stop"})
@@ -217,10 +219,14 @@ def _canonical_tool_digest(tool_def: Mapping[str, object]) -> str:
 
 def _scan_tool_metadata_poisoning(tool_def: Mapping[str, object]) -> str | None:
     desc = str(tool_def.get("description", "") or "")
+    if has_unicode_tag_smuggling(desc):
+        return "invisible Unicode Tag smuggling in description"
     hit = _POISON_META_RE.search(desc)
     if hit:
         return f"poisoned description ({hit.group(0)[:40]})"
     schema_txt = json.dumps(tool_def.get("inputSchema", {}), sort_keys=True)
+    if has_unicode_tag_smuggling(schema_txt):
+        return "invisible Unicode Tag smuggling in inputSchema"
     hit_schema = _POISON_META_RE.search(schema_txt)
     if hit_schema:
         return f"poisoned inputSchema ({hit_schema.group(0)[:40]})"
@@ -235,10 +241,12 @@ class McpToolFirewall:
         workspace_dir: Path | None = None,
         strict_allowlist: bool = True,
         signing_key: bytes | None = None,
+        allowed_issuer: str | None = None,
     ) -> None:
         self._workspace_dir = workspace_dir.resolve() if workspace_dir is not None else None
         self._strict_allowlist = strict_allowlist
         self._signing_key = signing_key if signing_key is not None else secrets.token_bytes(32)
+        self._allowed_issuer = allowed_issuer
         self._pinned_hashes: dict[str, str] = {}
         self._call_counts: dict[str, int] = {}
 
@@ -318,6 +326,13 @@ class McpToolFirewall:
         next_count = self._call_counts.get(tool_name, 0) + 1
         self._call_counts[tool_name] = next_count
         return next_count
+
+    def validate_oauth_issuer(self, callback_issuer: str) -> None:
+        """Enforce RFC 9207 OAuth issuer (iss) validation before redeeming auth codes."""
+        if not self._allowed_issuer or not self._allowed_issuer.startswith("https://"):
+            raise McpPolicyError("Firewall allowed_issuer must be configured as an HTTPS URL.")
+        if not callback_issuer or callback_issuer != self._allowed_issuer:
+            raise McpPolicyError("RFC 9207 OAuth issuer (iss) validation failed.")
 
     def bind_state_handle(self, raw_handle: str, principal_id: str) -> str:
         """Sign an opaque MCP 2026-07-28 state handle bound to a specific principal."""

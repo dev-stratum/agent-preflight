@@ -442,6 +442,30 @@ def scan_clike_source(
                                     has_bounds = any(_find_obj_prop(tokens, i, end_b, bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
                                     if not has_bounds:
                                         emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits turn/time/approval bounds.", tokens[mode_i].line, "Add explicit max_turns/timeout/approval_policy.", col=tokens[mode_i].col, cwe="CWE-250")
+                            exp_i = _find_obj_prop(tokens, r_i, r_end, "experimental")
+                            if exp_i is not None and exp_i < r_end and model_norm in GPT63_MODELS and tokens[exp_i].value == "{":
+                                exp_end = _match_brace_end(tokens, exp_i)
+                                pers_i = _find_obj_prop(tokens, exp_i, exp_end, "persistent")
+                                if pers_i is not None and pers_i < exp_end and tokens[pers_i].value == "{":
+                                    pers_end = _match_brace_end(tokens, pers_i)
+                                    dl_i = _find_obj_prop(tokens, pers_i, pers_end, "deadline")
+                                    dl_v = _resolve_str_tok(tokens[dl_i], str_env) if dl_i is not None and dl_i < pers_end else None
+                                    if dl_v != "24h":
+                                        emit("APF003", Severity.ERROR, Category.MIGRATION, f"gpt-6.3-astra reasoning.experimental.persistent.deadline must be '24h' (got {dl_v!r}).", tokens[pers_i].line, "Set deadline: '24h'.", col=tokens[pers_i].col)
+                                    if _find_obj_prop(tokens, r_i, r_end, "effort") is not None or _find_obj_prop(tokens, i, end_b, "reasoning_effort") is not None:
+                                        emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra persistent reasoning requires effort / reasoning_effort to be unset.", tokens[pers_i].line, "Remove effort / reasoning_effort when using persistent reasoning.", col=tokens[pers_i].col)
+                                    tools_idx = _find_obj_prop(tokens, i, end_b, "tools")
+                                    has_clock = False
+                                    if tools_idx is not None:
+                                        for t_k in range(tools_idx, end_b):
+                                            if tokens[t_k].kind == "STR" and tokens[t_k].str_value.lower() == "clock":
+                                                has_clock = True
+                                                break
+                                    if not has_clock:
+                                        emit("APF003", Severity.WARNING, Category.MIGRATION, "gpt-6.3-astra persistent reasoning expects the hosted 'clock' tool in tools.", tokens[pers_i].line, "Include the hosted clock tool in tools.", col=tokens[pers_i].col)
+                                    has_bounds = any(_find_obj_prop(tokens, i, end_b, bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
+                                    if not has_bounds:
+                                        emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits max_turns, max_steps, timeout, or approval_policy bounds.", tokens[pers_i].line, "Add explicit max_turns/timeout/approval_policy.", col=tokens[pers_i].col, cwe="CWE-250")
                         st_i = _find_obj_prop(tokens, i, end_b, "service_tier")
                         if st_i is not None and st_i < end_b:
                             st_v = _resolve_str_tok(tokens[st_i], str_env)

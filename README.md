@@ -43,13 +43,13 @@ All 4 runtimes ship clean, tested, zero-external-dependency implementations of *
 ## Installation
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.1
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.2
 ```
 
 Or run as a GitHub Composite Action:
 
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.5.1
+- uses: dev-stratum/agent-preflight@v0.5.2
   with:
     paths: "."
     format: "sarif"
@@ -89,6 +89,16 @@ agent-preflight --bundle-out audit-bundle --fail-on none .
 agent-preflight inventory --format markdown .
 agent-preflight audit-mcp --format markdown turn1.json turn2.json
 agent-preflight doctor
+```
+
+## Pre-commit Hook
+
+```yaml
+repos:
+  - repo: https://github.com/dev-stratum/agent-preflight
+    rev: v0.5.2
+    hooks:
+      - id: agent-preflight
 ```
 
 ## License

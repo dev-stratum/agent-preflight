@@ -427,6 +427,25 @@ def scan_python_source(
                         emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra persistent reasoning requires reasoning_effort / reasoning.effort to be unset.", call_node.lineno, "Remove effort / reasoning_effort when mode='persistent'.")
                     if not any(k in merged_vals for k in ("max_turns", "max_steps", "timeout", "approval_policy")):
                         emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits max_turns, max_steps, timeout, or approval_policy bounds.", call_node.lineno, "Add explicit turn/time/approval bounds to autonomous persistent sessions.", cwe="CWE-250", conf="medium")
+ 
+            exp_node = rmap.get("experimental")
+            if model_norm in GPT63_MODELS and isinstance(exp_node, ast.Dict):
+                exp_map = _dict_str_key_map(exp_node)
+                pers_node = exp_map.get("persistent")
+                if isinstance(pers_node, ast.Dict):
+                    pers_map = _dict_str_key_map(pers_node)
+                    dl_node = pers_map.get("deadline")
+                    dl_val = _resolve_str(dl_node, local_str) if dl_node is not None else None
+                    if dl_val != "24h":
+                        emit("APF003", Severity.ERROR, Category.MIGRATION, f"gpt-6.3-astra reasoning.experimental.persistent.deadline must be '24h' (got {dl_val!r}).", call_node.lineno, "Set deadline='24h'.")
+                    if "effort" in rmap or "reasoning_effort" in merged_vals:
+                        emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra persistent reasoning requires effort / reasoning_effort to be unset.", call_node.lineno, "Remove effort / reasoning_effort when using persistent reasoning.")
+                    tools_node = merged_vals.get("tools")
+                    has_clock = tools_node is not None and ('"clock"' in ast.unparse(tools_node).lower() or "'clock'" in ast.unparse(tools_node).lower())
+                    if not has_clock:
+                        emit("APF003", Severity.WARNING, Category.MIGRATION, "gpt-6.3-astra persistent reasoning expects the hosted 'clock' tool in tools.", call_node.lineno, "Include the hosted clock tool in tools.")
+                    if not any(k in merged_vals for k in ("max_turns", "max_steps", "timeout", "approval_policy")):
+                        emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits max_turns, max_steps, timeout, or approval_policy bounds.", call_node.lineno, "Add explicit turn/time/approval bounds to autonomous persistent sessions.", cwe="CWE-250", conf="medium")
 
         if "persistent" in merged_vals and isinstance(merged_vals["persistent"], ast.Constant) and merged_vals["persistent"].value is True:
             if not any(k in merged_vals for k in ("max_turns", "max_steps", "timeout", "approval_policy")):

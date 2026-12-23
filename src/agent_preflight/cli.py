@@ -30,7 +30,8 @@ from agent_preflight.models import TOOL_VERSION, Category, Finding, ScanReport, 
 from agent_preflight.polyglot_scanner import scan_clike_source
 from agent_preflight.py_scanner import scan_python_source
 from agent_preflight.report_diff import diff_scan_reports, format_report_diff_markdown
-from agent_preflight.rules import MODEL_RETIREMENTS, RULES, resolve_retirement_status
+from agent_preflight.rules import MODEL_RETIREMENTS, RULES, has_unicode_tag_smuggling, resolve_retirement_status
+from agent_preflight.stream_gate import McpPolicyError, McpToolFirewall
 from agent_preflight.sarif import (
     build_codex_csv,
     build_codex_findings_json,
@@ -394,7 +395,18 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
             upcoming.append((days, sunset_iso, m_id))
     upcoming.sort()
     next_ret = {"model": upcoming[0][2], "date": upcoming[0][1], "days": upcoming[0][0]} if upcoming else None
-    ok = py_ok and py_typed_ok and not csv_errs and not json_errs
+    tag_parity_ok = has_unicode_tag_smuggling("a" + chr(0xE0041)) and not has_unicode_tag_smuggling("clean")
+    fw_check = McpToolFirewall(allowed_issuer="https://auth.example.com")
+    issuer_parity_ok = False
+    try:
+        fw_check.validate_oauth_issuer("https://auth.example.com")
+        try:
+            fw_check.validate_oauth_issuer("https://other.example.com")
+        except McpPolicyError:
+            issuer_parity_ok = True
+    except McpPolicyError:
+        issuer_parity_ok = False
+    ok = py_ok and py_typed_ok and not csv_errs and not json_errs and tag_parity_ok and issuer_parity_ok
     payload: dict[str, object] = {
         "version": TOOL_VERSION,
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
@@ -404,6 +416,8 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
         "tracked_retirements": len(MODEL_RETIREMENTS),
         "codex_csv_schema_ok": not csv_errs,
         "codex_json_schema_ok": not json_errs,
+        "unicode_tag_parity_ok": tag_parity_ok,
+        "oauth_issuer_parity_ok": issuer_parity_ok,
         "next_upcoming_retirement": next_ret,
         "ok": ok,
     }
@@ -417,6 +431,7 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
             f"  py.typed LF: {py_typed_ok}\n"
             f"  Rules loaded: {len(RULES)} | Retirements tracked: {len(MODEL_RETIREMENTS)}\n"
             f"  Codex CSV schema OK: {not csv_errs} | Codex JSON schema OK: {not json_errs}\n"
+            f"  Firewall parity: UnicodeTags={tag_parity_ok} | RFC9207={issuer_parity_ok}\n"
             f"  Next upcoming retirement: {next_txt}\n"
         )
     return 0 if ok else 2
