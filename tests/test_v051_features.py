@@ -98,6 +98,6 @@ def test_updated_dec21_official_replacements() -> None:
     assert "gpt-6.2-sol" in (match_retired_model("gpt-5-pro", reference_date=DEC_21_2026) or ("", "", "", ""))[3]
     assert "gpt-live-transcribe" in (match_retired_model("whisper-1", reference_date=DEC_21_2026) or ("", "", "", ""))[3]
     assert "gpt-audio-1.5" in (match_retired_model("gpt-audio", reference_date=DEC_21_2026) or ("", "", "", ""))[3]
-    assert "gpt-image-2.5-sunburst" in (match_retired_model("gpt-image-1.5", reference_date=DEC_21_2026) or ("", "", "", ""))[3]
+    assert "gpt-image-2.6-sunburst" in (match_retired_model("gpt-image-1.5", reference_date=DEC_21_2026) or ("", "", "", ""))[3]
     assert "claude-sonnet-5-6" in (match_retired_model("claude-sonnet-4-5", reference_date=DEC_21_2026) or ("", "", "", ""))[3]
     assert "claude-opus-5-6" in (match_retired_model("claude-opus-4-5", reference_date=DEC_21_2026) or ("", "", "", ""))[3]

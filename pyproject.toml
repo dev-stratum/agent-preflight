@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-preflight"
-version = "0.5.6"
+version = "0.5.7"
 description = "Zero-dependency AI/MCP security, OWASP Agentic Top 10 (2026) posture, attack-chain correlation, CycloneDX 1.6 AI-BOM, coding-agent lockfile, cross-file taint, AST codemods, and native TS/Go/Rust runtime guardrails."
 readme = "README.md"
 license = "MIT"

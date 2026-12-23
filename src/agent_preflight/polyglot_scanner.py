@@ -330,6 +330,8 @@ def scan_clike_source(
             mcp_msg = DEPRECATED_MCP_METHODS.get(sval.strip().lower())
             if not prev_is_cmp and mcp_msg is not None:
                 emit("APF306", Severity.WARNING, Category.SECURITY, f"Deprecated MCP RPC '{sval.strip()}': {mcp_msg}", tok.line, mcp_msg, col=tok.col, cwe="CWE-345")
+            if not prev_is_cmp and sval.strip().lower() == "thinking_delta" and ("claude-opus-5-6" in raw_low or "claude-sonnet-5-6" in raw_low):
+                emit("APF009", Severity.NOTE, Category.MIGRATION, "Thinking summaries no longer stream on Claude Opus 5.6 / Sonnet 5.6 (empty thinking_delta keepalives arrive ~1/sec; full summary arrives at block end).", tok.line, "Reset idle timeouts on any event and opt into beta display='titles' for live progress.", col=tok.col)
             if not prev_is_cmp and sval.strip().lower() == "x-api-key" and ("api.anthropic.com" in raw_low or "claude-" in raw_low):
                 emit("APF009", Severity.NOTE, Category.MIGRATION, "Anthropic API 2026-10-21 SDK majors send Authorization: Bearer instead of X-Api-Key.", tok.line, "Confirm compatibility with Authorization: Bearer when upgrading to SDK 2.0 / 2026-10-21.", col=tok.col)
             if not prev_is_cmp and sval.strip().lower() == "mcp-session-id":
@@ -509,6 +511,13 @@ def scan_clike_source(
                                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Thinking is always on for '{model_val}'; thinking.type='disabled' fails.", tokens[tt_i].line, "Remove thinking: { type: 'disabled' }.", col=tokens[tt_i].col)
                                 if _find_obj_prop(tokens, th_i, th_end, "budget_tokens") is not None or (tt_i is not None and tt_i < th_end and _resolve_str_tok(tokens[tt_i], str_env) == "enabled"):
                                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Legacy thinking.budget_tokens / type='enabled' returns HTTP 400 on '{model_val}'.", tokens[th_i].line, "Remove legacy thinking flags and tune output_config.effort.", col=tokens[th_i].col)
+                        if model_norm.startswith(("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5")):
+                            th_bt = _find_obj_prop(tokens, i, end_b, "thinking")
+                            if th_bt is not None and th_bt < end_b and tokens[th_bt].value == "{":
+                                th_bt_end = _match_brace_end(tokens, th_bt)
+                                tt_bt = _find_obj_prop(tokens, th_bt, th_bt_end, "type")
+                                if tt_bt is not None and tt_bt < th_bt_end and _resolve_str_tok(tokens[tt_bt], str_env) == "between_tools":
+                                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"'{model_val}' returns HTTP 400 for thinking.type='between_tools'.", tokens[tt_bt].line, "Remove between_tools thinking mode and tune output_config.effort.", col=tokens[tt_bt].col)
                         for tok_k in ("max_input_tokens", "context_window", "max_tokens"):
                             tk_h = _find_obj_prop(tokens, i, end_b, tok_k)
                             if tk_h is not None and tk_h < end_b and model_norm.startswith("claude-haiku-5-5"):

@@ -147,7 +147,11 @@ runs:
         fi
 
         if [[ "${CMD}" == "posture" || "${CMD}" == "inventory" ]]; then
-          ARGS=("${CMD}" "--format" "${APF_FORMAT}")
+          SUB_FMT="${APF_FORMAT}"
+          if [[ "${SUB_FMT}" == "github" || "${SUB_FMT}" == "text" ]]; then
+            SUB_FMT="markdown"
+          fi
+          ARGS=("${CMD}" "--format" "${SUB_FMT}")
           if [[ -n "${APF_EXCLUDE}" ]]; then
             ARGS+=("--exclude" "${APF_EXCLUDE}")
           fi

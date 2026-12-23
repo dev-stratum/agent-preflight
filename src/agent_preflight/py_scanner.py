@@ -523,8 +523,12 @@ def scan_python_source(
                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Thinking is always on for '{model_val}'; thinking={{'type': 'disabled'}} fails.", merged_lines.get("thinking", call_node.lineno), "Remove thinking={'type': 'disabled'} and tune output_config.effort instead.")
                 if "budget_tokens" in tmap or ("type" in tmap and _resolve_str(tmap["type"], local_str) == "enabled"):
                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Legacy thinking={{'type': 'enabled', 'budget_tokens': ...}} returns HTTP 400 on '{model_val}'.", merged_lines.get("thinking", call_node.lineno), "Remove legacy thinking flags and tune output_config.effort instead.")
+            if model_norm.startswith(("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5")) and isinstance(thinking_node, ast.Dict):
+                tmap_bt = _dict_str_key_map(thinking_node)
+                if "type" in tmap_bt and _resolve_str(tmap_bt["type"], local_str) == "between_tools":
+                    emit("APF009", Severity.ERROR, Category.MIGRATION, f"'{model_val}' returns HTTP 400 for thinking={{'type': 'between_tools'}}.", merged_lines.get("thinking", call_node.lineno), "Remove between_tools thinking mode and tune output_config.effort instead.")
             if model_val is not None and is_always_on_thinking_claude(model_val) and "output_config" in merged_vals:
-                emit("APF009", Severity.NOTE, Category.MIGRATION, f"Structured outputs on '{model_val}' no longer guarantee strict schema match.", merged_lines.get("output_config", call_node.lineno), "Validate parsed JSON against your schema server-side.", conf="high")
+                emit("APF009", Severity.NOTE, Category.MIGRATION, f"Structured outputs on '{model_val}' can return HTTP 200 with stop_reason='schema_enforcement_failed'.", merged_lines.get("output_config", call_node.lineno), "Check stop_reason != 'schema_enforcement_failed' before JSON parsing and validate server-side.", conf="high")
             msgs_node = merged_vals.get("messages")
             if isinstance(msgs_node, ast.List) and msgs_node.elts:
                 elts = msgs_node.elts
@@ -614,6 +618,8 @@ def scan_python_source(
                 mcp_msg = DEPRECATED_MCP_METHODS.get(sval.strip().lower())
                 if mcp_msg is not None:
                     emit("APF306", Severity.WARNING, Category.SECURITY, f"Deprecated MCP RPC '{sval.strip()}': {mcp_msg}", lno, mcp_msg, cwe="CWE-345")
+                if sval.strip().lower() == "thinking_delta" and ("claude-opus-5-6" in raw_low or "claude-sonnet-5-6" in raw_low):
+                    emit("APF009", Severity.NOTE, Category.MIGRATION, "Thinking summaries no longer stream on Claude Opus 5.6 / Sonnet 5.6 (empty thinking_delta keepalives arrive ~1/sec; full summary arrives at block end).", lno, "Reset idle timeouts on any event and opt into beta display='titles' for live progress.")
                 if sval.strip().lower() == "x-api-key" and (has_anthropic_import or "api.anthropic.com" in raw_low or "claude-" in raw_low):
                     emit("APF009", Severity.NOTE, Category.MIGRATION, "Anthropic API 2026-10-21 SDK majors send Authorization: Bearer instead of X-Api-Key.", lno, "Confirm compatibility with Authorization: Bearer when upgrading to SDK 2.0 / 2026-10-21.")
                 if "requeststate" in sval.lower() and not has_hmac_verify:

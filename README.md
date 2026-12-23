@@ -13,7 +13,7 @@ It bridges the exact gap between traditional SAST scanners and real-world agenti
 ## 30-Second Quickstart
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.6
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.7
 
 agent-preflight doctor                                     # Verify runtime, rules, parity & schemas
 agent-preflight posture --format markdown .                # OWASP ASI01-ASI10 score + Attack Chains
@@ -51,7 +51,7 @@ All 4 runtimes ship clean, tested, zero-external-dependency implementations of *
 ## GitHub Composite Action & Codex Security Interoperability
 
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.5.6
+- uses: dev-stratum/agent-preflight@v0.5.7
   with:
     paths: "."
     format: "sarif"
@@ -103,7 +103,7 @@ Clean, zero-finding adapters live under:
 
 ## Pairing With OpenAI Codex Security
 
-`openai/codex-security` 0.14+ provides `cs dependency alerts` for OSV package-vulnerability matching alongside model-assisted security scans. `agent-preflight` complements it with deterministic, offline checks that require zero model calls or API keys: OpenAI/Anthropic model and endpoint retirements, `ft:` fine-tune tracking, `requirements.toml` / `codex.toml` `deny_read` policies, `.claude/settings.local.json` state leaks, SHA-256 Agent Skill lockfiles, MCP `2026-07-28` compliance, OWASP `ASI01`–`ASI10` posture scoring, cross-file attack chains, CycloneDX 1.6 AI-BOM exports, and zero-dependency TS/Go/Rust runtime firewalls.
+`openai/codex-security` 0.15.0 (plus `0.14+`'s `cs dependency alerts`) provides multi-pass patching, attack chains, dependency reachability, and OSV package-vulnerability matching alongside model-assisted security scans. `agent-preflight` complements it with deterministic, offline checks that require zero model calls or API keys: OpenAI/Anthropic model and endpoint retirements, `ft:` fine-tune tracking, `requirements.toml` / `codex.toml` `deny_read` policies, `.claude/settings.local.json` state leaks, SHA-256 Agent Skill lockfiles, MCP `2026-07-28` compliance, OWASP `ASI01`–`ASI10` posture scoring, cross-file attack chains, CycloneDX 1.6 AI-BOM exports, and zero-dependency TS/Go/Rust runtime firewalls.
 
 ## Verification & Benchmarks
 
@@ -127,7 +127,7 @@ Clean, zero-finding adapters live under:
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.5.6
+    rev: v0.5.7
     hooks:
       - id: agent-preflight
 ```

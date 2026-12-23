@@ -2,6 +2,20 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.7] - 2026-12-23
+
+### Fixed
+- Fixed `action.yml` failing with exit code 2 when `command: "posture"` or `command: "inventory"` runs without overriding default `format: "github"` (maps `"github"`/`"text"` → `"markdown"` automatically).
+- Fixed `gpt-4o-2024-05-13` (and `ft:gpt-4o-2024-05-13:...`) shutdown date to **`2026-10-23`** instead of matching the later `2027-01-14` generic `gpt-4o` rule.
+- Updated `gpt-image-1` → `gpt-image-2.5-sunburst`/`flare`, `gpt-image-1-mini`/`1.5` → `gpt-image-2.6-sunburst`/`flare`, `gpt-4o`/`gpt-4.1` notices → official `gpt-6-luna` (with tool/fine-tune caveats for `gpt-6.2-astra`), and `gpt-5.1` → `gpt-6.2-sol`.
+- Updated `README.md` to reference `openai/codex-security` `0.15.0`.
+
+### Added
+- Completed all 9 models in OpenAI's Jan 20, 2027 audio/realtime retirement batch (`gpt-audio-mini`, `gpt-4o-audio`, `gpt-4o-mini-audio`, `gpt-4o-realtime`, `gpt-realtime-mini`, `gpt-4o-mini-realtime`).
+- Added `thinking: {"type": "between_tools"}` HTTP 400 detection on `claude-opus-5-6`, `claude-sonnet-5-6`, and `claude-opus-5-5` (`APF009`, Python + TS/JS).
+- Upgraded Claude 5.6 `output_config` `NOTE` to flag silent HTTP 200 `stop_reason='schema_enforcement_failed'` and added `thinking_delta` keepalive / non-streaming summary `NOTE` (no false positives on `5-5`).
+- Added regression tests in `tests/test_v057_audit_fixes.py`.
+
 ## [0.5.6] - 2026-12-23
 
 ### Fixed
