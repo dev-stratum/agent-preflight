@@ -12,6 +12,7 @@ from agent_preflight.rules import (
     CLAUDE_HAIKU_55_CLIFF_THRESHOLD,
     CONTEXT_CLIFF_TOKEN_THRESHOLD,
     DEPRECATED_ANTHROPIC_BETAS,
+    DEPRECATED_MCP_METHODS,
     EU_RESIDENCY_TIER_MODELS,
     GPT6_LUNA_MODEL,
     GPT62_PLUS_MODELS,
@@ -511,6 +512,8 @@ def scan_python_source(
             for removed_kw in ("temperature", "top_p", "top_k"):
                 if removed_kw in merged_vals:
                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Anthropic API 2026-10-21 removes '{removed_kw}' (HTTP 400 even at default values).", merged_lines.get(removed_kw, call_node.lineno), f"Remove '{removed_kw}' from Anthropic messages.create().")
+            if model_val is not None and is_always_on_thinking_claude(model_val) and "bedrock-mantle" in raw_low:
+                emit("APF009", Severity.NOTE, Category.MIGRATION, f"'{model_val}' is not available on Amazon Bedrock's bedrock-mantle endpoint yet.", call_node.lineno, "Use standard bedrock-runtime or stay on 5.5 until bedrock-mantle support ships.")
             if model_norm.startswith("claude-opus-4-8") and "speed" in merged_vals and _resolve_str(merged_vals["speed"], local_str) == "fast":
                 emit("APF009", Severity.ERROR, Category.MIGRATION, "claude-opus-4-8 speed='fast' was retired on 2026-11-30.", merged_lines.get("speed", call_node.lineno), "Remove speed='fast' or migrate to claude-opus-5-6.")
             thinking_node = merged_vals.get("thinking")
@@ -579,6 +582,10 @@ def scan_python_source(
                     if pkg and (pkg.endswith("@latest") or (not re.search(r"@\d+\.\d+\.\d+", pkg) and "==" not in pkg)):
                         emit("APF301", Severity.WARNING, Category.SUPPLY_CHAIN, f"Subprocess launches unpinned package '{pkg}' via {cmd0}.", call_node.lineno, "Pin an exact package version.", cwe="CWE-1357")
 
+        if name.endswith("fine_tuning.jobs.create"):
+            status_ft, sev_ft, _days_ft = resolve_retirement_status("2026-12-15", today)
+            emit("APF001", sev_ft, Category.MIGRATION, f"OpenAI self-serve fine-tuning API {status_ft} on 2026-12-15; fine_tuning.jobs.create() is no longer available.", call_node.lineno, "Use prompt/context engineering or an alternate training route; existing ft: models remain usable for inference until their base model retires.")
+
         if name.endswith("sse_client") or name.endswith("SseServerTransport"):
             emit("APF306", Severity.WARNING, Category.SECURITY, f"'{name}' relies on legacy HTTP+SSE transport deprecated in MCP 2026-07-28.", call_node.lineno, "Migrate to stateless Streamable HTTP.", cwe="CWE-345")
 
@@ -604,6 +611,11 @@ def scan_python_source(
                     emit("APF306", Severity.WARNING, Category.SECURITY, "Deprecated 'Mcp-Session-Id' header used (removed in MCP 2026-07-28).", lno, "Switch to stateless MCP requests with HMAC-bound state handles.", cwe="CWE-345")
                 if _NON_LOOPBACK_HTTP_RE.match(sval.strip()) and ("mcp" in sval.lower() or "/sse" in sval.lower()):
                     emit("APF303", Severity.ERROR, Category.SECURITY, f"Unencrypted non-loopback MCP endpoint '{sval[:80]}'.", lno, "Use HTTPS for remote MCP servers.", cwe="CWE-319")
+                mcp_msg = DEPRECATED_MCP_METHODS.get(sval.strip().lower())
+                if mcp_msg is not None:
+                    emit("APF306", Severity.WARNING, Category.SECURITY, f"Deprecated MCP RPC '{sval.strip()}': {mcp_msg}", lno, mcp_msg, cwe="CWE-345")
+                if sval.strip().lower() == "x-api-key" and (has_anthropic_import or "api.anthropic.com" in raw_low or "claude-" in raw_low):
+                    emit("APF009", Severity.NOTE, Category.MIGRATION, "Anthropic API 2026-10-21 SDK majors send Authorization: Bearer instead of X-Api-Key.", lno, "Confirm compatibility with Authorization: Bearer when upgrading to SDK 2.0 / 2026-10-21.")
                 if "requeststate" in sval.lower() and not has_hmac_verify:
                     emit("APF306", Severity.WARNING, Category.SECURITY, "MCP requestState referenced without HMAC/integrity verification.", lno, "Verify requestState with hmac.compare_digest before trusting it.", cwe="CWE-345", conf="medium")
                 beta_msg = DEPRECATED_ANTHROPIC_BETAS.get(sval.strip().lower())

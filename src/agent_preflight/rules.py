@@ -132,11 +132,20 @@ ALWAYS_ON_THINKING_CLAUDE_PREFIXES: tuple[str, ...] = (
     "claude-sonnet-5-6",
 )
 
+DEPRECATED_MCP_METHODS: dict[str, str] = {
+    "logging/setlevel": "Removed in MCP 2026-07-28; set log level per-request instead.",
+    "notifications/roots/list_changed": "Removed in MCP 2026-07-28 (Roots deprecated under SEP-2577).",
+    "notifications/initialized": "Removed in MCP 2026-07-28 stateless core; carry version/capabilities in _meta.",
+    "resources/subscribe": "Replaced in MCP 2026-07-28 by subscriptions/listen.",
+    "resources/unsubscribe": "Replaced in MCP 2026-07-28 by subscriptions/listen.",
+}
+
 RETIRED_API_ENDPOINTS: dict[str, tuple[str, str]] = {
     "/v1/assistants": ("2026-08-26", "Migrate to the Responses API."),
     "/v1/threads": ("2026-08-26", "Migrate to Responses API conversations/previous_response_id."),
     "/v1/prompts": ("2026-11-30", "Migrate to versioned developer messages or Responses API."),
     "/v1/evals": ("2026-11-30", "Migrate to an external evaluation harness."),
+    "/v1/fine_tuning/jobs": ("2026-12-15", "Self-serve fine-tuning API shut down Dec 15, 2026; existing ft: models remain usable for inference until their base model retires."),
     "/v1/audio/translations": ("2027-02-26", "Migrate to Realtime translation sessions."),
 }
 

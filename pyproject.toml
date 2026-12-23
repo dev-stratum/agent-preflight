@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-preflight"
-version = "0.5.3"
+version = "0.5.4"
 description = "Zero-dependency AI/MCP security, coding-agent lockfile, polyglot cross-file taint, AI-BOM, AST codemod, and native runtime guardrail suite."
 readme = "README.md"
 license = "MIT"

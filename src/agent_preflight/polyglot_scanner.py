@@ -12,6 +12,7 @@ from agent_preflight.rules import (
     CLAUDE_HAIKU_55_CLIFF_THRESHOLD,
     CONTEXT_CLIFF_TOKEN_THRESHOLD,
     DEPRECATED_ANTHROPIC_BETAS,
+    DEPRECATED_MCP_METHODS,
     GPT6_LUNA_MODEL,
     GPT62_PLUS_MODELS,
     GPT62_UNSUPPORTED_PARAMS,
@@ -326,6 +327,11 @@ def scan_clike_source(
                 if ep in sval:
                     status, sev, _days = resolve_retirement_status(ep_date, today)
                     emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", tok.line, ep_msg, col=tok.col)
+            mcp_msg = DEPRECATED_MCP_METHODS.get(sval.strip().lower())
+            if not prev_is_cmp and mcp_msg is not None:
+                emit("APF306", Severity.WARNING, Category.SECURITY, f"Deprecated MCP RPC '{sval.strip()}': {mcp_msg}", tok.line, mcp_msg, col=tok.col, cwe="CWE-345")
+            if not prev_is_cmp and sval.strip().lower() == "x-api-key" and ("api.anthropic.com" in raw_low or "claude-" in raw_low):
+                emit("APF009", Severity.NOTE, Category.MIGRATION, "Anthropic API 2026-10-21 SDK majors send Authorization: Bearer instead of X-Api-Key.", tok.line, "Confirm compatibility with Authorization: Bearer when upgrading to SDK 2.0 / 2026-10-21.", col=tok.col)
             if not prev_is_cmp and sval.strip().lower() == "mcp-session-id":
                 emit("APF306", Severity.WARNING, Category.SECURITY, "Deprecated 'Mcp-Session-Id' header used (removed in MCP 2026-07-28).", tok.line, "Use stateless MCP requests with HMAC-bound state handles.", col=tok.col, cwe="CWE-345")
             if _NON_LOOPBACK_HTTP_RE.match(sval.strip()) and ("mcp" in sval.lower() or "/sse" in sval.lower()):

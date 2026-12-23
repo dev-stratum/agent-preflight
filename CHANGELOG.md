@@ -2,6 +2,14 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.4] - 2026-12-23
+
+### Added
+- **MCP `2026-07-28` removed RPC checks (`APF306`, Python + TS/JS)**: Added `DEPRECATED_MCP_METHODS` flagging `logging/setLevel`, `notifications/roots/list_changed`, `notifications/initialized`, `resources/subscribe`, and `resources/unsubscribe` (skipping equality comparisons so defensive middleware never false-positives).
+- **OpenAI self-serve fine-tuning cutoff (`APF001`)**: Added `/v1/fine_tuning/jobs` (`2026-12-15`) and `fine_tuning.jobs.create()` detection (existing `ft:` models stay usable for inference until their base model retires).
+- **Anthropic API `2026-10-21` & Dec 22 notes (`APF009`)**: Flags legacy `X-Api-Key` headers only in Anthropic-scoped files (recommending `Authorization: Bearer`) and emits a `NOTE` when `claude-opus-5-6` / `claude-sonnet-5-6` are paired with `bedrock-mantle`.
+- Added regression tests in `tests/test_v054_dec23_mcp_and_ft.py`.
+
 ## [0.5.3] - 2026-12-23
 
 ### Added

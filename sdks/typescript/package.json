@@ -1,6 +1,6 @@
 {
   "name": "agent-preflight-sdk",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "type": "module",
   "description": "Zero-dependency TypeScript runtime guardrails (StreamToolCallGate and McpToolFirewall) for MCP 2026-07-28 and streaming LLM tool calls.",
