@@ -16,7 +16,8 @@ Use this skill when modifying LLM integrations, MCP configs, coding-agent settin
    ```
 2. Generate an AI-BOM or offline audit bundle:
    ```bash
-   python -m agent_preflight inventory --format markdown .
+   python -m agent_preflight posture --format markdown .
+   python -m agent_preflight inventory --format cyclonedx . > aibom.cdx.json
    python -m agent_preflight --bundle-out audit-bundle --fail-on none .
    ```
 3. Run the full verification suite after edits:

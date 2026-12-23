@@ -16,14 +16,15 @@ python -m pip install -e ".[dev]" mypy
 pytest -v
 mypy --strict src
 python benchmarks/evaluate.py --strict
-python -m agent_preflight --fail-on note src integrations AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
+python -m agent_preflight --fail-on note src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
+python -m agent_preflight doctor
 ```
 
 ## Engineering Rules
 
-1. **Zero runtime dependencies**: Python 3.10+ standard library only inside `src/agent_preflight/` (no `tomllib`, `StrEnum`, `Self`, or `datetime.UTC`).
+1. **Zero runtime dependencies**: Python 3.10+ standard library only inside `src/agent_preflight/` (no `tomllib`, `StrEnum`, `Self`, or `datetime.UTC`). Zero external dependencies inside `sdks/typescript`, `sdks/go`, and `sdks/rust`.
 2. **Zero network/telemetry imports**: Offline-only execution is enforced by AST tests in `tests/test_cli_sarif_and_privacy.py`.
-3. **Rule stability**: Keep existing rule IDs (`APF001`–`APF306`) stable. Every new check needs both vulnerable and clean benchmark coverage proving false-positive resistance.
+3. **Rule stability**: Keep existing rule IDs (`APF001`–`APF308`, 25 rules) stable. Every new check needs both vulnerable and clean benchmark coverage proving false-positive resistance.
 4. **Privacy hygiene**: Never commit real names, personal emails, local absolute paths, or live API keys. Use RFC 2606 `@example.com` addresses and synthetic dummy tokens.
 5. **Line endings**: Keep LF line endings across all files (enforced via `.gitattributes`). `src/agent_preflight/py.typed` must remain a single `\n` byte.
 

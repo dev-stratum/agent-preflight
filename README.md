@@ -13,7 +13,7 @@ It bridges the exact gap between traditional SAST scanners and real-world agenti
 ## 30-Second Quickstart
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.5
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.6
 
 agent-preflight doctor                                     # Verify runtime, rules, parity & schemas
 agent-preflight posture --format markdown .                # OWASP ASI01-ASI10 score + Attack Chains
@@ -51,7 +51,7 @@ All 4 runtimes ship clean, tested, zero-external-dependency implementations of *
 ## GitHub Composite Action & Codex Security Interoperability
 
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.5.5
+- uses: dev-stratum/agent-preflight@v0.5.6
   with:
     paths: "."
     format: "sarif"
@@ -101,12 +101,33 @@ Clean, zero-finding adapters live under:
 - `integrations/go/safe_mcp_gateway.go` (MCP `2026-07-28` stateless OAuth `iss` validation, HMAC state handle, bounded `http.Client` timeout)
 - `integrations/rust/safe_tool_sandbox.rs` (Safe path canonicalization, bounded command args, zero `.unwrap()`/`.expect()`)
 
+## Pairing With OpenAI Codex Security
+
+`openai/codex-security` 0.14+ provides `cs dependency alerts` for OSV package-vulnerability matching alongside model-assisted security scans. `agent-preflight` complements it with deterministic, offline checks that require zero model calls or API keys: OpenAI/Anthropic model and endpoint retirements, `ft:` fine-tune tracking, `requirements.toml` / `codex.toml` `deny_read` policies, `.claude/settings.local.json` state leaks, SHA-256 Agent Skill lockfiles, MCP `2026-07-28` compliance, OWASP `ASI01`–`ASI10` posture scoring, cross-file attack chains, CycloneDX 1.6 AI-BOM exports, and zero-dependency TS/Go/Rust runtime firewalls.
+
+## Verification & Benchmarks
+
+- **Offline test suite**: `pytest -v` (zero network access, zero third-party runtime dependencies).
+- **Strict typing**: `mypy --strict src` targeting `python_version = "3.10"` (tested across Python 3.10–3.13 on Linux & Windows).
+- **Polyglot benchmark corpus**: `python benchmarks/evaluate.py --strict` evaluates 40 files across 8 languages, MCP configs, Agent Skills, `settings.local.json`, and GitHub Actions YAML (20 vulnerable + 20 clean hard negatives, verifying Python and TypeScript cross-file taint hops).
+- **Native SDK verification**: `sdk-tests` CI job runs `node --test` (TypeScript), `go vet` + `go test` (Go), and `cargo test --offline` (Rust FIPS 180-4 SHA-256 / HMAC-SHA256).
+- **Self-dogfooding**: CI enforces 0 findings and 0 inline suppressions across `src/`, `integrations/`, `sdks/`, docs, and workflows.
+- **Release artifacts**: Tagged releases attach deterministic `aibom.cdx.json`, `owasp-asi-scorecard.md`, and `SHA256SUMS.txt`.
+
+## Limitations & Non-Goals
+
+- Static taint analysis uses bounded AST and token-pattern summaries — it does not perform full whole-program SSA, pointer alias analysis, or symbolic execution.
+- CycloneDX 1.6 validation checks structural invariants offline; it does not resolve external PURLs or contact vulnerability feeds.
+- Vendor model retirement dates and API rules reflect point-in-time snapshots (updated through Dec 23, 2026); custom org policies can be layered via `.preflight.json`.
+- Runtime SDKs guard tool calls and metadata in-process; they do not act as OS-level container sandboxes or network proxies.
+- Not published to PyPI, npm, or crates.io by design — install directly from GitHub tags or run via the Composite Action.
+
 ## Pre-commit Hook
 
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.5.5
+    rev: v0.5.6
     hooks:
       - id: agent-preflight
 ```

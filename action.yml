@@ -1,21 +1,25 @@
 name: "agent-preflight"
-description: "Zero-dependency AI/MCP security, cross-file taint, AI-BOM inventory, MCP 2026-07-28, and OpenAI/Anthropic migration verification gate."
+description: "Zero-dependency AI/MCP security, OWASP ASI01-ASI10 posture, attack-chain, CycloneDX 1.6 AI-BOM, lockfile, and migration verification gate."
 author: "dev-stratum"
 branding:
   icon: "shield"
   color: "blue"
 
 inputs:
+  command:
+    description: "Subcommand: scan, posture, inventory, verify-lock, or doctor."
+    required: false
+    default: "scan"
   paths:
     description: "Space-separated repository-relative paths to scan."
     required: false
     default: "."
   format:
-    description: "Output format: text, json, sarif, github, codex-csv, codex-json, markdown-pr, or html."
+    description: "Output format (scan: text/json/sarif/github/codex-csv/codex-json/markdown-pr/html; posture: markdown/json; inventory: markdown/json/cyclonedx)."
     required: false
     default: "github"
   fail-on:
-    description: "Minimum severity that fails the job: error, warning, note, or none."
+    description: "Minimum severity that fails scan: error, warning, note, or none."
     required: false
     default: "error"
   sarif-out:
@@ -24,6 +28,10 @@ inputs:
     default: ""
   html-out:
     description: "Optional path to write a self-contained offline HTML report."
+    required: false
+    default: ""
+  bundle-out:
+    description: "Optional directory to write all 7 offline audit artifacts."
     required: false
     default: ""
   baseline:
@@ -50,6 +58,14 @@ inputs:
     description: "Optional git ref for hunk-level PR diff scanning (e.g. origin/main)."
     required: false
     default: ""
+  verify-deny-diff:
+    description: "Optional git ref to check for removed .claude/settings*.json deny rules."
+    required: false
+    default: ""
+  no-config:
+    description: "Ignore .preflight.json discovery when scanning explicit target paths."
+    required: false
+    default: "false"
   python-version:
     description: "Python version to configure via actions/setup-python@v5."
     required: false
@@ -72,6 +88,12 @@ outputs:
   files-scanned:
     description: "Number of files scanned."
     value: ${{ steps.scan.outputs.files_scanned }}
+  owasp-asi-score:
+    description: "OWASP Agentic Top 10 (2026) posture score (0-100)."
+    value: ${{ steps.scan.outputs.owasp_asi_score }}
+  owasp-asi-grade:
+    description: "OWASP Agentic Top 10 (2026) posture grade (A-F)."
+    value: ${{ steps.scan.outputs.owasp_asi_grade }}
 
 runs:
   using: "composite"
@@ -86,17 +108,21 @@ runs:
       shell: bash
       env:
         APF_ACTION_PATH: ${{ github.action_path }}
+        APF_COMMAND: ${{ inputs.command }}
         APF_PATHS: ${{ inputs.paths }}
         APF_FORMAT: ${{ inputs.format }}
         APF_FAIL_ON: ${{ inputs.fail-on }}
         APF_SARIF_OUT: ${{ inputs.sarif-out }}
         APF_HTML_OUT: ${{ inputs.html-out }}
+        APF_BUNDLE_OUT: ${{ inputs.bundle-out }}
         APF_BASELINE: ${{ inputs.baseline }}
         APF_EXCLUDE: ${{ inputs.exclude }}
         APF_DISABLE: ${{ inputs.disable }}
         APF_ONLY_RULES: ${{ inputs.only-rules }}
         APF_MAX_FINDINGS: ${{ inputs.max-findings }}
         APF_DIFF_REF: ${{ inputs.diff-ref }}
+        APF_VERIFY_DENY_DIFF: ${{ inputs.verify-deny-diff }}
+        APF_NO_CONFIG: ${{ inputs.no-config }}
         APF_VERIFY_CODEX: ${{ inputs.verify-codex-schema }}
       run: |
         set -euo pipefail
@@ -106,6 +132,31 @@ runs:
           SEP=":"
         fi
         export PYTHONPATH="${APF_ACTION_PATH}/src${PYTHONPATH:+${SEP}${PYTHONPATH}}"
+
+        IFS=' ' read -r -a TARGET_PATHS <<< "${APF_PATHS}"
+        CMD="${APF_COMMAND:-scan}"
+
+        if [[ "${CMD}" == "doctor" ]]; then
+          python -m agent_preflight doctor
+          exit $?
+        fi
+
+        if [[ "${CMD}" == "verify-lock" ]]; then
+          python -m agent_preflight verify-lock "${TARGET_PATHS[@]}"
+          exit $?
+        fi
+
+        if [[ "${CMD}" == "posture" || "${CMD}" == "inventory" ]]; then
+          ARGS=("${CMD}" "--format" "${APF_FORMAT}")
+          if [[ -n "${APF_EXCLUDE}" ]]; then
+            ARGS+=("--exclude" "${APF_EXCLUDE}")
+          fi
+          if [[ "${APF_NO_CONFIG}" == "true" ]]; then
+            ARGS+=("--no-config")
+          fi
+          python -m agent_preflight "${ARGS[@]}" "${TARGET_PATHS[@]}"
+          exit $?
+        fi
 
         ARGS=(
           "--format" "${APF_FORMAT}"
@@ -119,6 +170,9 @@ runs:
         fi
         if [[ -n "${APF_HTML_OUT}" ]]; then
           ARGS+=("--html-out" "${APF_HTML_OUT}")
+        fi
+        if [[ -n "${APF_BUNDLE_OUT}" ]]; then
+          ARGS+=("--bundle-out" "${APF_BUNDLE_OUT}")
         fi
         if [[ -n "${APF_BASELINE}" ]]; then
           ARGS+=("--baseline" "${APF_BASELINE}")
@@ -138,9 +192,14 @@ runs:
         if [[ -n "${APF_DIFF_REF}" ]]; then
           ARGS+=("--diff" "${APF_DIFF_REF}")
         fi
+        if [[ -n "${APF_VERIFY_DENY_DIFF}" ]]; then
+          ARGS+=("--verify-deny-diff" "${APF_VERIFY_DENY_DIFF}")
+        fi
+        if [[ "${APF_NO_CONFIG}" == "true" ]]; then
+          ARGS+=("--no-config")
+        fi
         if [[ "${APF_VERIFY_CODEX}" == "true" ]]; then
           ARGS+=("--verify-codex-schema")
         fi
 
-        IFS=' ' read -r -a TARGET_PATHS <<< "${APF_PATHS}"
         python -m agent_preflight "${ARGS[@]}" "${TARGET_PATHS[@]}"

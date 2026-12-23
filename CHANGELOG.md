@@ -2,6 +2,20 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.6] - 2026-12-23
+
+### Fixed
+- Upgraded `action.yml` from the `v0.4.0` input set to full `v0.5.6` parity (`command` supporting `scan`/`posture`/`inventory`/`verify-lock`/`doctor`, `bundle-out`, `verify-deny-diff`, `no-config`, and outputs `owasp-asi-score` / `owasp-asi-grade`).
+- Updated `cli.py` so `--github-output` always computes and emits `owasp_asi_score` and `owasp_asi_grade`.
+- Fixed stale `APF001`–`APF306` rule range and missing `sdks` dogfood path in `CONTRIBUTING.md`.
+- Synced `.codex/skills/agent-preflight/SKILL.md` with `posture` and `inventory --format cyclonedx`.
+- Added `Changelog` URL to `pyproject.toml` and synced `0.5.6` across Python, TypeScript, Rust, and `README.md`.
+
+### Added
+- `.github/workflows/release.yml` now attaches deterministic `aibom.cdx.json`, `owasp-asi-scorecard.md`, and `SHA256SUMS.txt` artifacts to every published GitHub Release.
+- Added `Pairing With OpenAI Codex Security`, `Verification & Benchmarks`, and `Limitations & Non-Goals` sections to `README.md`.
+- Added `tests/test_v056_polish.py` guarding all fixes above.
+
 ## [0.5.5] - 2026-12-23
 
 ### Added

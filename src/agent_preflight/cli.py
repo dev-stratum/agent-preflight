@@ -29,7 +29,7 @@ from agent_preflight.inventory import InventoryReport, build_inventory, format_i
 from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source
 from agent_preflight.mcp_audit import audit_mcp_snapshots, format_mcp_audit_markdown
 from agent_preflight.models import TOOL_VERSION, Category, Finding, ScanReport, Severity
-from agent_preflight.owasp_asi import compute_asi_posture, format_asi_markdown, map_rule_to_asi
+from agent_preflight.owasp_asi import AsiPosture, compute_asi_posture, format_asi_markdown, map_rule_to_asi
 from agent_preflight.polyglot_scanner import scan_clike_source
 from agent_preflight.py_scanner import scan_python_source
 from agent_preflight.report_diff import diff_scan_reports, format_report_diff_markdown
@@ -338,13 +338,16 @@ def _format_text(report: ScanReport, base_dir: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _write_github_output(out_file: str, report: ScanReport) -> None:
+def _write_github_output(out_file: str, report: ScanReport, posture: AsiPosture | None = None) -> None:
     entries = [
         f"findings_count={report.total_count}",
         f"error_count={report.error_count}",
         f"warning_count={report.warning_count}",
         f"files_scanned={report.files_scanned}",
     ]
+    if posture is not None:
+        entries.append(f"owasp_asi_score={posture.score}")
+        entries.append(f"owasp_asi_grade={posture.grade}")
     with Path(out_file).open("a", encoding="utf-8") as handle:
         handle.write("\n".join(entries) + "\n")
 
@@ -692,7 +695,7 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
         report.truncated_count = len(report.findings) - opts.max_findings
         report.findings = report.findings[: opts.max_findings]
 
-    need_rich = bool(opts.html_out or opts.bundle_out or opts.format in ("html", "json"))
+    need_rich = bool(opts.html_out or opts.bundle_out or opts.github_output or opts.format in ("html", "json"))
     chains = correlate_attack_chains(report, repo_root=base_dir) if need_rich else []
     posture = compute_asi_posture(report, chain_count=len(chains)) if need_rich else None
 
@@ -724,7 +727,7 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
             (bdir / "owasp-asi-scorecard.md").write_text(format_asi_markdown(posture) + "\n" + format_attack_chains_markdown(chains), encoding="utf-8")
 
     if opts.github_output:
-        _write_github_output(opts.github_output, report)
+        _write_github_output(opts.github_output, report, posture=posture)
 
     output_str = ""
     if opts.format == "text":

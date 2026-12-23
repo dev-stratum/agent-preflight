@@ -39,9 +39,10 @@ jobs:
           pytest -v
           mypy --strict src
           python benchmarks/evaluate.py --strict
-          python -m agent_preflight --fail-on note --format text src integrations AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
+          python -m agent_preflight --fail-on note --format text src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
+          python -m agent_preflight doctor
 
-      - name: Create GitHub Release from CHANGELOG
+      - name: Create GitHub Release with CycloneDX AI-BOM and SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
@@ -49,6 +50,11 @@ jobs:
             echo "Release ${TAG} already exists; leaving it untouched."
             exit 0
           fi
+          ASSET_DIR="${RUNNER_TEMP}/apf_release_assets"
+          mkdir -p "${ASSET_DIR}"
+          python -m agent_preflight inventory --format cyclonedx src integrations sdks > "${ASSET_DIR}/aibom.cdx.json"
+          python -m agent_preflight posture --format markdown src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows > "${ASSET_DIR}/owasp-asi-scorecard.md"
+          (cd "${ASSET_DIR}" && sha256sum aibom.cdx.json owasp-asi-scorecard.md > SHA256SUMS.txt)
           python - <<'PY'
           import os
           from pathlib import Path
@@ -72,4 +78,10 @@ jobs:
           out_file = Path(os.environ["RUNNER_TEMP"]) / "release_notes.md"
           out_file.write_text(notes + "\n", encoding="utf-8")
           PY
-          gh release create "${TAG}" --title "${TAG}" --notes-file "${RUNNER_TEMP}/release_notes.md" --verify-tag
+          gh release create "${TAG}" \
+            --title "${TAG}" \
+            --notes-file "${RUNNER_TEMP}/release_notes.md" \
+            --verify-tag \
+            "${ASSET_DIR}/aibom.cdx.json" \
+            "${ASSET_DIR}/owasp-asi-scorecard.md" \
+            "${ASSET_DIR}/SHA256SUMS.txt"
