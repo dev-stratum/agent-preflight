@@ -2,6 +2,15 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.8] - 2026-12-24
+
+### Changed
+- Cleaned up GitHub Languages detection in `.gitattributes` by excluding `sdks/**/*.json`, `sdks/**/*.toml`, and `sdks/**/*.mod` so the sidebar reflects only Python, Rust, TypeScript, and Go.
+- Redesigned the `README.md` hero section for readability (concise tagline + scannable `At a Glance` table, removing dense bold paragraph walls).
+- Added `sdks/README.md` documenting offline test commands and parity guarantees for the TypeScript, Go, and Rust runtime SDKs.
+- Synced version `0.5.8` across `pyproject.toml`, `models.py`, `sdks/typescript/package.json`, `sdks/rust/Cargo.toml`, and `README.md`.
+- Added `tests/test_v058_polish.py` guarding Linguist exclusions, `sdks/README.md`, and README hero cleanliness.
+
 ## [0.5.7] - 2026-12-23
 
 ### Fixed

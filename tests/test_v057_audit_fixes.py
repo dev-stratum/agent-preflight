@@ -4,6 +4,7 @@ import textwrap
 from datetime import date
 from pathlib import Path
 
+from agent_preflight.models import TOOL_VERSION
 from agent_preflight.polyglot_scanner import scan_clike_source
 from agent_preflight.py_scanner import scan_python_source
 from agent_preflight.rules import match_retired_model
@@ -81,5 +82,5 @@ def test_action_maps_github_format_and_readme_mentions_0150() -> None:
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "0.15.0" in readme
-    assert "@v0.5.7" in readme
-    assert "rev: v0.5.7" in readme
+    assert f"@v{TOOL_VERSION}" in readme
+    assert f"rev: v{TOOL_VERSION}" in readme

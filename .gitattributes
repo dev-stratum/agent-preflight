@@ -36,3 +36,6 @@ sdks/** -linguist-documentation linguist-detectable=true
 sdks/typescript/**/*.ts linguist-language=TypeScript
 sdks/go/*.go linguist-language=Go
 sdks/rust/**/*.rs linguist-language=Rust
+sdks/**/*.json -linguist-detectable
+sdks/**/*.toml -linguist-detectable
+sdks/**/*.mod -linguist-detectable
